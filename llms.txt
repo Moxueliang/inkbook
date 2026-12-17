@@ -19,7 +19,10 @@
 - [docs/02-使用场景.md](docs/02-使用场景.md): 伴侣来信 / 初心提醒 / 漂流瓶 / 给女儿单向信的流程与示例
 - [docs/03-系统架构与协议草案.md](docs/03-系统架构与协议草案.md): 设备 / 服务端 / 投递端组成与最小 HTTP API 草案
 - [docs/04-内容与安全边界.md](docs/04-内容与安全边界.md): 语气规范、隐私、漂流瓶审核、女儿信规则
-- [docs/05-硬件接入待确认.md](docs/05-硬件接入待确认.md): 给厂家的硬件规格与 SDK 待确认清单
+- [docs/05-硬件接入待确认.md](docs/05-硬件接入待确认.md): K8902 已确认硬件事实（屏幕/引脚/4G/固件）与仍未确认项清单
+- [k8902/README.md](k8902/README.md): 合宙 K8902 电子工牌适配 v0.1（LuatOS 固件 + Python 渲染/投递服务、烧录与验证步骤、已知限制；未真机验证）
+- [k8902/firmware/](k8902/firmware/): K8902 LuatOS 固件目录（main.lua / fromlove.lua / config.lua.example / libs / res）
+- [k8902/server/](k8902/server/): K8902 Python 渲染器与本地投递服务（render.py / app.py / selftest.py）
 - [NOTICE.md](NOTICE.md): 出处与署名说明
 - [mockups/preview.html](mockups/preview.html): 静态概念预览（墨水屏 + 投递输入）
 - [llms-full.txt](llms-full.txt): 本仓库全部文档的单个纯文本文件

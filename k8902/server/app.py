@@ -1,0 +1,600 @@
+#!/usr/bin/env python3
+"""「来自爱的信」K8902 本地 MVP 服务端（Flask + SQLite）。
+
+这是 docs/03 协议草案的一个最小可跑子集，只用于本地/自托管演示：
+- 设备用 IMEI（device_id）+ Bearer token 拉取下一封待显示的信；
+- 发信人通过投信链接 /send/<invite_token> 写 1–60 字的信；
+- 服务端用 render.py 渲染成 K8902 的 172800 字节 6 色点阵 .bin 供设备下载；
+- 设备显示成功后 POST ack。
+
+不包含：生产级鉴权、多用户/账号体系、漂流瓶审核后台、限流、HTTPS 终止、消息定时/过期等。
+"""
+from __future__ import annotations
+
+import argparse
+import hmac
+import os
+import re
+import secrets
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from flask import (
+    Flask,
+    current_app,
+    g,
+    jsonify,
+    render_template,
+    render_template_string,
+    request,
+    send_file,
+)
+
+from render import (
+    FRAME_BYTES,
+    FontError,
+    MAX_LABEL_CHARS,
+    MAX_TEXT_CHARS,
+    RenderError,
+    normalize_text,
+    render_message,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_DATA_DIR = BASE_DIR / "data"
+DEFAULT_DEVICE_ID = "860000000000001"  # 15 位示例 IMEI，真机由 hmeta.devid() 得到
+DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+# 只做最基础的礼貌过滤；生产级内容审核不在此 MVP 范围内。
+SENSITIVE_WORDS = (
+    "加微信",
+    "加我微信",
+    "加qq",
+    "qq群",
+    "代购",
+    "刷单",
+    "兼职日结",
+    "贷款",
+    "博彩",
+    "赌博",
+    "色情",
+    "约炮",
+    "傻逼",
+    "滚蛋",
+)
+URL_RE = re.compile(r"https?://|www\.", re.IGNORECASE)
+
+LANDING_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>来自爱的信 · K8902 本地服务</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center;
+      background: #fbf5ec; color: #3c332d;
+      font-family: "Noto Serif SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    main { max-width: 520px; padding: 40px 28px; line-height: 1.8; }
+    h1 { font-size: 24px; font-weight: 600; margin: 0 0 12px; }
+    code { background: #f1e6d8; padding: 2px 6px; border-radius: 4px; }
+    p { margin: 8px 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>来自爱的信 · K8902 本地服务</h1>
+    <p>服务正在运行。请用启动日志或 <code>python3 app.py --list</code> 里的投信链接
+       <code>/send/&lt;invite_token&gt;</code> 打开投递页。</p>
+    <p>设备端接口位于 <code>/api/v1/devices/&lt;device_id&gt;/next</code>。</p>
+    <p>这是本地 MVP，不包含生产级鉴权、多用户与漂流瓶审核后台。</p>
+  </main>
+</body>
+</html>
+"""
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def data_dir_from_env_or_arg(data_dir: str | Path | None = None) -> Path:
+    raw = data_dir or os.environ.get("LOVE_DATA_DIR") or DEFAULT_DATA_DIR
+    return Path(raw).expanduser().resolve()
+
+
+def public_base_url(host: str = "127.0.0.1", port: int = 5000) -> str:
+    configured = os.environ.get("LOVE_PUBLIC_URL")
+    if configured:
+        return configured.rstrip("/")
+    display_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    return f"http://{display_host}:{port}"
+
+
+def _connect(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path), timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db(data_dir: Path) -> None:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "images").mkdir(parents=True, exist_ok=True)
+    conn = _connect(data_dir / "love.sqlite3")
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS devices (
+                id TEXT PRIMARY KEY,
+                token TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS invites (
+                token TEXT PRIMARY KEY,
+                device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                label TEXT NOT NULL DEFAULT '宝贝',
+                revoked INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                invite_token TEXT,
+                from_label TEXT NOT NULL,
+                text TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                shown_at TEXT,
+                acked_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_device_status
+                ON messages(device_id, status, created_at);
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _new_device_record(conn: sqlite3.Connection, device_id: str, name: str, label: str) -> dict:
+    now = utc_now()
+    token = "dev_" + secrets.token_urlsafe(24)
+    invite_token = "inv_" + secrets.token_urlsafe(18)
+    conn.execute(
+        "INSERT INTO devices (id, token, name, created_at) VALUES (?, ?, ?, ?)",
+        (device_id, token, name, now),
+    )
+    conn.execute(
+        "INSERT INTO invites (token, device_id, label, revoked, created_at) VALUES (?, ?, ?, 0, ?)",
+        (invite_token, device_id, label or "宝贝", now),
+    )
+    conn.commit()
+    return {
+        "device_id": device_id,
+        "device_name": name,
+        "device_token": token,
+        "invite_token": invite_token,
+        "invite_label": label or "宝贝",
+    }
+
+
+def seed_demo_if_empty(data_dir: Path) -> dict | None:
+    conn = _connect(data_dir / "love.sqlite3")
+    try:
+        count = conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
+        if count:
+            return None
+        return _new_device_record(conn, DEFAULT_DEVICE_ID, "示例工牌", "宝贝")
+    finally:
+        conn.close()
+
+
+def create_device(data_dir: Path, device_id: str, name: str = "", label: str = "宝贝") -> dict:
+    if not DEVICE_ID_RE.match(device_id):
+        raise ValueError("device_id 只能包含字母、数字、下划线、点和短横线（1–64 位）。")
+    init_db(data_dir)
+    conn = _connect(data_dir / "love.sqlite3")
+    try:
+        exists = conn.execute("SELECT 1 FROM devices WHERE id = ?", (device_id,)).fetchone()
+        if exists:
+            raise ValueError(f"设备 {device_id} 已存在。")
+        return _new_device_record(conn, device_id, name or "我的工牌", label or "宝贝")
+    finally:
+        conn.close()
+
+
+def list_devices(data_dir: Path) -> list[dict]:
+    init_db(data_dir)
+    conn = _connect(data_dir / "love.sqlite3")
+    try:
+        devices = []
+        for row in conn.execute("SELECT id, token, name, created_at FROM devices ORDER BY created_at, id"):
+            invites = [
+                {
+                    "token": inv["token"],
+                    "label": inv["label"],
+                    "revoked": bool(inv["revoked"]),
+                }
+                for inv in conn.execute(
+                    "SELECT token, label, revoked FROM invites WHERE device_id = ? ORDER BY created_at",
+                    (row["id"],),
+                )
+            ]
+            devices.append(
+                {
+                    "id": row["id"],
+                    "token": row["token"],
+                    "name": row["name"],
+                    "created_at": row["created_at"],
+                    "invites": invites,
+                }
+            )
+        return devices
+    finally:
+        conn.close()
+
+
+def find_sensitive_word(text: str) -> str | None:
+    lowered = text.lower()
+    for word in SENSITIVE_WORDS:
+        if word.lower() in lowered:
+            return word
+    if URL_RE.search(text):
+        return "链接"
+    return None
+
+
+def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
+    directory = data_dir_from_env_or_arg(data_dir)
+    init_db(directory)
+
+    app = Flask(__name__, template_folder=str(BASE_DIR / "templates"))
+    app.config.update(
+        DATA_DIR=directory,
+        DB_PATH=directory / "love.sqlite3",
+        IMAGES_DIR=directory / "images",
+        MAX_CONTENT_LENGTH=64 * 1024,
+        SEED_INFO=None,
+    )
+    if seed:
+        app.config["SEED_INFO"] = seed_demo_if_empty(directory)
+
+    def get_db() -> sqlite3.Connection:
+        conn = g.get("_love_db")
+        if conn is None:
+            conn = _connect(current_app.config["DB_PATH"])
+            g._love_db = conn
+        return conn
+
+    @app.teardown_appcontext
+    def close_db(_exc: BaseException | None) -> None:
+        conn = g.pop("_love_db", None)
+        if conn is not None:
+            conn.close()
+
+    def lookup_invite(token: str) -> sqlite3.Row | None:
+        return get_db().execute(
+            """
+            SELECT i.token, i.device_id, i.label, i.revoked, d.name AS device_name
+            FROM invites i JOIN devices d ON d.id = i.device_id
+            WHERE i.token = ? AND i.revoked = 0
+            """,
+            (token,),
+        ).fetchone()
+
+    def authenticate_device(device_id: str):
+        header = request.headers.get("Authorization", "")
+        if not header.lower().startswith("bearer "):
+            return None, (jsonify(error="需要设备令牌（Authorization: Bearer <token>）。"), 401)
+        token = header[7:].strip()
+        row = get_db().execute(
+            "SELECT id, token, name FROM devices WHERE id = ?", (device_id,)
+        ).fetchone()
+        if row is None or not token or not hmac.compare_digest(row["token"], token):
+            return None, (jsonify(error="设备令牌无效。"), 401)
+        return row, None
+
+    def no_store(response):
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.get("/")
+    def index():
+        return render_template_string(LANDING_HTML)
+
+    @app.get("/healthz")
+    def healthz():
+        return jsonify(ok=True, frame_bytes=FRAME_BYTES)
+
+    @app.get("/send/<invite_token>")
+    def send_page(invite_token: str):
+        invite = lookup_invite(invite_token)
+        if invite is None:
+            return (
+                render_template(
+                    "send.html",
+                    valid=False,
+                    error="这个投信链接不存在，或者已经失效了。请向收信人确认新的链接。",
+                    invite_token=invite_token,
+                    invite_label="宝贝",
+                    device_name="TA",
+                ),
+                404,
+            )
+        return render_template(
+            "send.html",
+            valid=True,
+            error=None,
+            invite_token=invite_token,
+            invite_label=invite["label"] or "宝贝",
+            device_name=invite["device_name"] or "TA",
+        )
+
+    @app.post("/api/v1/invites/<invite_token>/messages")
+    def create_message(invite_token: str):
+        invite = lookup_invite(invite_token)
+        if invite is None:
+            return jsonify(error="这个投信链接不存在，或者已经失效了。"), 404
+
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            payload = request.form.to_dict(flat=True)
+
+        try:
+            text = normalize_text(payload.get("text", ""))
+            if not text:
+                raise RenderError("信里还没有字呢，写一句再寄出吧。")
+            if len(text) > MAX_TEXT_CHARS:
+                raise RenderError("这封信有点长，先写 60 字以内好吗？")
+            blocked = find_sensitive_word(text)
+            if blocked:
+                raise RenderError("这句话里有些词不太适合寄出，换一种温暖的说法吧。")
+
+            label_raw = payload.get("from_label")
+            if label_raw is not None and not isinstance(label_raw, str):
+                raise RenderError("来源标签格式不太对。")
+            label_clean = " ".join((label_raw or "").replace("\u3000", " ").split())
+            if len(label_clean) > MAX_LABEL_CHARS:
+                raise RenderError(f"来源标签最多 {MAX_LABEL_CHARS} 个字。")
+            label = label_clean or invite["label"] or "宝贝"
+
+            frame, _image = render_message(text, label)
+        except RenderError as exc:
+            return jsonify(error=str(exc)), 400
+        except FontError as exc:
+            return jsonify(error=f"服务器字体配置有问题：{exc}"), 500
+
+        message_id = "msg_" + secrets.token_hex(8)
+        created_at = utc_now()
+        images_dir: Path = current_app.config["IMAGES_DIR"]
+        images_dir.mkdir(parents=True, exist_ok=True)
+        bin_path = images_dir / f"{message_id}.bin"
+        tmp_path = images_dir / f".{message_id}.bin.tmp"
+        try:
+            tmp_path.write_bytes(frame)
+            os.replace(tmp_path, bin_path)
+        except OSError as exc:
+            tmp_path.unlink(missing_ok=True)
+            return jsonify(error=f"保存点阵文件失败：{exc}"), 500
+
+        db = get_db()
+        try:
+            db.execute(
+                """
+                INSERT INTO messages
+                    (id, device_id, invite_token, from_label, text, status, created_at)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (message_id, invite["device_id"], invite_token, label, text, created_at),
+            )
+            db.commit()
+        except sqlite3.Error as exc:
+            db.rollback()
+            bin_path.unlink(missing_ok=True)
+            return jsonify(error=f"保存消息失败：{exc}"), 500
+
+        response = jsonify(
+            ok=True,
+            message_id=message_id,
+            device_id=invite["device_id"],
+            from_label=label,
+            text=text,
+            image_url=f"/api/v1/images/{message_id}.bin",
+            image_bytes=len(frame),
+            created_at=created_at,
+        )
+        response.status_code = 201
+        return no_store(response)
+
+    @app.get("/api/v1/devices/<device_id>/next")
+    def next_message(device_id: str):
+        device, error = authenticate_device(device_id)
+        if error is not None:
+            return error
+        row = get_db().execute(
+            """
+            SELECT id, from_label, text, created_at
+            FROM messages
+            WHERE device_id = ? AND status = 'pending'
+            ORDER BY created_at ASC, rowid ASC
+            LIMIT 1
+            """,
+            (device["id"],),
+        ).fetchone()
+        if row is None:
+            return "", 204, {"Cache-Control": "no-store"}
+
+        response = jsonify(
+            message_id=row["id"],
+            kind="partner",
+            from_label=row["from_label"],
+            text=row["text"],
+            created_at=row["created_at"],
+            image_url=f"/api/v1/images/{row['id']}.bin",
+            image_bytes=FRAME_BYTES,
+            display={"mode": "image", "ttl_seconds": 3600},
+        )
+        return no_store(response)
+
+    @app.get("/api/v1/images/<message_id>.bin")
+    def message_image(message_id: str):
+        row = get_db().execute(
+            """
+            SELECT m.id, m.device_id, d.token
+            FROM messages m JOIN devices d ON d.id = m.device_id
+            WHERE m.id = ?
+            """,
+            (message_id,),
+        ).fetchone()
+        if row is None:
+            return jsonify(error="消息不存在。"), 404
+        header = request.headers.get("Authorization", "")
+        if not header.lower().startswith("bearer "):
+            return jsonify(error="需要设备令牌（Authorization: Bearer <token>）。"), 401
+        token = header[7:].strip()
+        if not token or not hmac.compare_digest(row["token"], token):
+            return jsonify(error="设备令牌无效。"), 401
+        bin_path: Path = current_app.config["IMAGES_DIR"] / f"{message_id}.bin"
+        if not bin_path.is_file():
+            return jsonify(error="点阵文件不存在，请重新发信。"), 404
+        response = send_file(
+            str(bin_path),
+            mimetype="application/octet-stream",
+            as_attachment=False,
+            download_name=f"{message_id}.bin",
+            max_age=0,
+        )
+        return no_store(response)
+
+    @app.post("/api/v1/devices/<device_id>/messages/<message_id>/ack")
+    def ack_message(device_id: str, message_id: str):
+        device, error = authenticate_device(device_id)
+        if error is not None:
+            return error
+        db = get_db()
+        row = db.execute(
+            "SELECT id, status, shown_at FROM messages WHERE id = ? AND device_id = ?",
+            (message_id, device["id"]),
+        ).fetchone()
+        if row is None:
+            return jsonify(error="没有找到这条消息。"), 404
+
+        if row["status"] != "acked":
+            payload = request.get_json(silent=True) or {}
+            if not isinstance(payload, dict):
+                payload = {}
+            now = utc_now()
+            shown_at = payload.get("shown_at")
+            if not isinstance(shown_at, str) or not shown_at.strip() or len(shown_at) > 64:
+                shown_at = now
+            shown_seconds = payload.get("shown_seconds")
+            if isinstance(shown_seconds, bool) or not isinstance(shown_seconds, (int, float)):
+                shown_seconds = None
+            try:
+                db.execute(
+                    """
+                    UPDATE messages
+                    SET status = 'acked', shown_at = ?, acked_at = ?
+                    WHERE id = ? AND device_id = ?
+                    """,
+                    (shown_at.strip(), now, message_id, device["id"]),
+                )
+                db.commit()
+            except sqlite3.Error as exc:
+                db.rollback()
+                return jsonify(error=f"确认失败：{exc}"), 500
+            response = jsonify(
+                ok=True,
+                message_id=message_id,
+                status="acked",
+                shown_at=shown_at.strip(),
+                shown_seconds=shown_seconds,
+                acked_at=now,
+            )
+            return no_store(response)
+
+        response = jsonify(
+            ok=True,
+            message_id=message_id,
+            status="acked",
+            shown_at=row["shown_at"],
+            already_acked=True,
+        )
+        return no_store(response)
+
+    return app
+
+
+def print_seed_info(info: dict | None, data_dir: Path, base_url: str) -> None:
+    print("=" * 64)
+    print("来自爱的信 · K8902 本地 MVP 服务")
+    print(f"  数据目录: {data_dir}")
+    if info:
+        print("  已自动创建示例设备与投信链接（仅本地演示，请勿用于生产）：")
+        print(f"    device_id:    {info['device_id']}")
+        print(f"    device_token: {info['device_token']}")
+        print(f"    invite_token: {info['invite_token']}")
+        print(f"    投信页面:     {base_url}/send/{info['invite_token']}")
+        print(f"    固件 config:  BASE_URL = \"{base_url}\"")
+    else:
+        print("  数据库里已有设备；可用 `python3 app.py --list` 查看本地调试信息。")
+    print("  说明：本地 MVP，不含生产级鉴权、多用户与漂流瓶审核后台。")
+    print("=" * 64)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="来自爱的信 · K8902 本地 MVP 服务端")
+    parser.add_argument("--host", default=os.environ.get("LOVE_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("LOVE_PORT", "5000")))
+    parser.add_argument("--data-dir", default=os.environ.get("LOVE_DATA_DIR"))
+    parser.add_argument("--list", action="store_true", help="列出本地设备与投信链接（含 token，仅本地调试）")
+    parser.add_argument("--create-device", metavar="DEVICE_ID", help="手工创建设备，例如 IMEI")
+    parser.add_argument("--name", default="", help="配合 --create-device 的设备名称")
+    parser.add_argument("--label", default="宝贝", help="配合 --create-device 的默认来源标签")
+    args = parser.parse_args(argv)
+
+    data_dir = data_dir_from_env_or_arg(args.data_dir)
+    base_url = public_base_url(args.host, args.port)
+
+    if args.list:
+        devices = list_devices(data_dir)
+        if not devices:
+            print("还没有设备；先运行 `python3 app.py` 自动生成示例设备。")
+            return 0
+        print("本地调试信息（含设备 token，请勿公开）：")
+        for device in devices:
+            print(f"- device_id: {device['id']}  name: {device['name'] or '-'}")
+            print(f"  device_token: {device['token']}")
+            for invite in device["invites"]:
+                state = "已作废" if invite["revoked"] else "可用"
+                print(
+                    f"  invite[{state}] label={invite['label']}: "
+                    f"{base_url}/send/{invite['token']}"
+                )
+        return 0
+
+    if args.create_device:
+        try:
+            info = create_device(data_dir, args.create_device, args.name, args.label)
+        except ValueError as exc:
+            print(f"创建失败：{exc}", file=sys.stderr)
+            return 1
+        print("已创建设备与投信链接（请妥善保存，仅本地调试显示）：")
+        print(f"  device_id:    {info['device_id']}")
+        print(f"  device_token: {info['device_token']}")
+        print(f"  invite_token: {info['invite_token']}")
+        print(f"  投信页面:     {base_url}/send/{info['invite_token']}")
+        return 0
+
+    app = create_app(data_dir)
+    print_seed_info(app.config.get("SEED_INFO"), data_dir, base_url)
+    debug = os.environ.get("LOVE_DEBUG", "").strip().lower() in ("1", "true", "yes")
+    app.run(host=args.host, port=args.port, debug=debug, threaded=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
