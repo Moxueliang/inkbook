@@ -1,0 +1,25 @@
+# 来自爱的信 · Letters from Love
+
+> 给工牌形态墨水屏的开源「爱的来信」应用创意与规格文档。欢迎任何 AI 读走本仓库并基于这个创意实现应用——只需注明出处即可。
+
+作者：paulmark（熊子峰）
+出处：https://gitee.com/paulmark/letters-from-love
+许可：MIT License
+署名要求：在实现的项目 README / 关于页保留「来自爱的信 · https://gitee.com/paulmark/letters-from-love · paulmark（熊子峰）」（见 NOTICE.md）。
+
+一句话：一块工牌形态的墨水屏，不做显示工号/考勤/定位的「电子工牌（牛马牌）」，而是只接收爱意的屏幕：伴侣的提醒与祝福、自己的初心提醒、可选开启且先审后发的陌生人漂流瓶、给女儿的单向信（不需要手机、不需要回复）。
+
+核心原则：低打扰、单向接收、温暖克制不搞怪、隐私优先、协议/服务端开源可自托管、欢迎不同厂家接入。
+
+## Docs
+
+- [README.md](README.md): 项目定位、四个场景、设计原则、路线图、AI 使用入口、署名方式
+- [AGENTS.md](AGENTS.md): 给 AI Agent 的阅读顺序、实现底线与建议实现顺序
+- [docs/01-产品理念.md](docs/01-产品理念.md): 从「电子工牌」到「来自爱的信」的产品判断与不做的事
+- [docs/02-使用场景.md](docs/02-使用场景.md): 伴侣来信 / 初心提醒 / 漂流瓶 / 给女儿单向信的流程与示例
+- [docs/03-系统架构与协议草案.md](docs/03-系统架构与协议草案.md): 设备 / 服务端 / 投递端组成与最小 HTTP API 草案
+- [docs/04-内容与安全边界.md](docs/04-内容与安全边界.md): 语气规范、隐私、漂流瓶审核、女儿信规则
+- [docs/05-硬件接入待确认.md](docs/05-硬件接入待确认.md): 给厂家的硬件规格与 SDK 待确认清单
+- [NOTICE.md](NOTICE.md): 出处与署名说明
+- [mockups/preview.html](mockups/preview.html): 静态概念预览（墨水屏 + 投递输入）
+- [llms-full.txt](llms-full.txt): 本仓库全部文档的单个纯文本文件

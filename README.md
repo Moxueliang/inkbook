@@ -1,5 +1,9 @@
 # 来自爱的信 · Letters from Love
 
+> **AI 友好：欢迎任何 AI 读走这个仓库，基于这个创意实现你自己的应用。**
+> 只需注明出处即可：**来自爱的信 · Letters from Love**（https://gitee.com/paulmark/letters-from-love ，作者 paulmark / 熊子峰）。
+> 给 AI 的入口：[`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt) · [`llms-full.txt`](llms-full.txt) · [`NOTICE.md`](NOTICE.md)
+
 > 给工牌形态墨水屏的另一个方向：它不是显示工号与考勤的「牛马牌」，而是一块放在身边、只接收爱意的屏幕。
 
 一块墨水屏可以显示很多信息：天气、股价、待办、工牌。但最打动人的一种用法，是让它成为「来自爱的信」——
@@ -13,6 +17,21 @@
 也是伴侣对我叮嘱和祝福的窗口，是爸爸写给女儿的单向信，是偶尔收到的一封陌生人来信。
 
 这个仓库是「来自爱的信」开源应用项目：**协议、服务端、投递端与设备端适配**，希望厂商的墨水屏工牌硬件能接入它；你也可以自托管，不依赖商业云。
+
+## 可以怎么让 AI 用它
+
+把下面这句话丢给一个能读网页/仓库的 AI：
+
+```text
+去读这个仓库：https://gitee.com/paulmark/letters-from-love
+它是一个叫「来自爱的信」的墨水屏应用创意。请基于它帮我实现一个应用
+（Web 模拟器 / 服务端 / 投递页 / 设备端适配任选），遵守 README 和 docs 里的产品原则，
+并在你的项目里注明出处：创意与原始文档来自「来自爱的信」https://gitee.com/paulmark/letters-from-love 。
+```
+
+- AI 先读 [`AGENTS.md`](AGENTS.md) 或 [`llms.txt`](llms.txt)；需要完整原文时读 [`llms-full.txt`](llms-full.txt)；
+- 引用/改编/再实现都可以，唯一请求是保留出处（见 [`NOTICE.md`](NOTICE.md)）；
+- 代码按 [MIT License](LICENSE) 授权；文档与创意同样欢迎引用，注明出处即可。
 
 ## 为什么做这个
 
@@ -73,7 +92,11 @@
 ```text
 letters-from-love/
 ├── README.md
-├── LICENSE
+├── AGENTS.md                     # 给 AI Agent 的阅读与实现说明
+├── llms.txt                      # 给 AI 的精简索引（llmstxt.org 风格）
+├── llms-full.txt                 # 给 AI 的单文件全文（README + docs）
+├── NOTICE.md                     # 出处与署名说明
+├── LICENSE                       # MIT
 ├── CONTRIBUTING.md
 ├── docs/                         # 产品理念、使用场景、架构协议、内容安全、硬件待确认
 └── mockups/preview.html          # 概念预览：墨水屏显示 + 投递预览（纯静态）
@@ -93,9 +116,22 @@ letters-from-love/
 
 见 [`docs/05-硬件接入待确认.md`](docs/05-硬件接入待确认.md)。最低限度需要：屏幕尺寸/分辨率、网络方式（WiFi/蓝牙/4G）、SDK 或可用的 HTTP/MQTT 拉取能力、是否可以二次开发/刷固件、设备唯一标识与 OTA 方式。
 
+## 出处与署名
+
+如果你基于本仓库的创意、文档或代码实现应用，请在你的项目 README、应用说明或「关于」页面保留：
+
+```text
+本项目的创意与原始文档来自「来自爱的信」(Letters from Love)
+https://gitee.com/paulmark/letters-from-love
+作者：paulmark（熊子峰）
+Licensed under MIT.
+```
+
+详见 [`NOTICE.md`](NOTICE.md)。
+
 ## 项目状态
 
-概念阶段（v0.1）。没有现成代码，正在征求想法、硬件信息与共创者。欢迎开 Issue 讲你想让它显示什么、你希望收到谁的信。
+概念阶段（v0.2 · AI-friendly）。正在征求想法、硬件信息、AI 实现与共创者。欢迎开 Issue 讲你想让它显示什么、你希望收到谁的信。
 
 ## License
 
