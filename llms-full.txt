@@ -658,7 +658,9 @@ Authorization: Bearer <device_token>
 本项目属于 [来自爱的信 · Letters from Love](../README.md)，遵循 MIT License；底层屏幕/低功耗逻辑改写自
 [openLuat/LuatOS](https://gitee.com/openLuat/LuatOS) 的 `module/Air8902/factory` 出厂工程，来源署名见 [`NOTICE.md`](../NOTICE.md)。
 
-![K8902 预览：宝贝来信](preview/sample_baobei.png)
+![K8902 外壳效果图（白色外壳 + 宝贝来信）](preview/hero_shell.png)
+
+> 外壳效果图：`preview/hero_shell.png` 与 `preview/with-shell/*_shell.png` 是把 480×720 样张合成到 K8902 官方白色外壳渲染图上（外壳底图来自合宙 K8902 使用手册，仅作效果示意；屏幕内画面为我们的渲染）。纯屏幕样张仍在 `preview/sample_*.png`。
 
 ---
 
@@ -719,7 +721,7 @@ k8902/
 │   ├── templates/send.html       # /send/<invite_token> 投递页
 │   ├── requirements.txt          # Flask>=3.0、Pillow>=10.0
 │   └── data/                     # 运行时 SQLite 与点阵文件（已 gitignore，不提交）
-└── preview/                      # 样例预览 PNG（480×720，小尺寸）
+└── preview/                      # 样例平滑预览 PNG（480×720）、hero_shell.png 与 with-shell/*_shell.png
 ```
 
 ---
@@ -785,7 +787,7 @@ cp config.lua.example config.lua
 ### 环境
 
 - Python 3（建议 3.10+）、标准库 `sqlite3`；
-- Pillow（本机已有 12.3；中文字体默认 `/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc`）；
+- Pillow（本机已有 12.3；正文字体默认 Noto Serif CJK SC，页眉/页脚默认 Noto Sans CJK，见第 5 节）；
 - Flask（`requirements.txt` 已列）。
 
 ```bash
@@ -812,8 +814,8 @@ python3 app.py --list                              # 查看本地设备/投信�
 python3 app.py --create-device 861234567890123 --name 我的工牌 --label 宝贝
 ```
 
-环境变量：`LOVE_DATA_DIR`、`LOVE_FONT`、`LOVE_HOST`、`LOVE_PORT`、`LOVE_PUBLIC_URL`、`LOVE_DEBUG`、`LOVE_ROTATION`、
-`LOVE_FLIP_X`、`LOVE_FLIP_Y`、`LOVE_NIBBLE_ORDER`。
+环境变量：`LOVE_DATA_DIR`、`LOVE_FONT`、`LOVE_UI_FONT`、`LOVE_HOST`、`LOVE_PORT`、`LOVE_PUBLIC_URL`、`LOVE_DEBUG`、
+`LOVE_ROTATION`、`LOVE_FLIP_X`、`LOVE_FLIP_Y`、`LOVE_NIBBLE_ORDER`、`LOVE_SHELL_BASE`。
 
 ### API（docs/03 的 MVP 子集）
 
@@ -872,11 +874,19 @@ curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" \
 - 画布：物理 **480×720 竖屏**设计，再按配置旋转成 **720×480** 逻辑缓冲区；
 - 颜色索引：黑 `0`、白 `1`、黄 `2`、红 `3`、蓝 `5`、绿 `6`（`0x4` 不会出现）；
 - 打包：4-bit，两像素/字节，stride 360 字节，输出固定 **172800 字节**；
-- 版式：白底黑字；顶部红色小爱心 + 「来自 · 宝贝/自己/漂流瓶/女儿」小字；黄色短横点缀；
-  中间大字号正文自动换行（1–60 字，过长自动缩小字号；空消息/超长/敏感词/链接会礼貌拒绝）；
-  底部「来自爱的信 · letters-from-love」；
-- 字体：默认 `/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc`，可用 `LOVE_FONT=/path/to/font.ttc` 覆盖；
-  找不到字体会给出明确错误；
+- **2× 超采样与平滑预览**：先在 960×1440 的 RGB 画布绘制 Serif 正文与矢量心形/圆角短线，再用 `LANCZOS`
+  缩到 480×720 保存为平滑预览 PNG；`.bin` 由平滑图按「白底到各墨色的混合线段」做最近颜色映射（阈值 0.5，
+  不做抖动），保证只产生合法 6 色索引且没有噪点；
+- **字体与层级**：正文默认 **Noto Serif CJK SC Medium**
+  `/usr/share/fonts/opentype/noto/NotoSerifCJK-Medium.ttc`，缺失时用 Regular 再回退现有 Noto Sans CJK 逻辑；
+  页眉（红心 + `来自 · 宝贝/自己/漂流瓶/女儿`）用 Noto Sans CJK Medium 24px，页脚 `来自爱的信 · letters-from-love`
+  用 Noto Sans CJK Regular 17px；可用 `LOVE_FONT` 覆盖正文字体、`LOVE_UI_FONT` 覆盖页眉页脚，
+  全部找不到时会给出包含路径与环境变量名的清晰错误；
+- **中文排版**：按 `，。！？；：、` 等标点切句，优先让断行落在标点处并均衡合并成 1–3 行；
+  单句过长时按行宽均衡拆分，避免行首标点、孤字成行，避免拆开「好好吃饭」「不要太努力」等常用短语与叠词；
+  行高 1.55 倍，正文整体在画布中部垂直居中（页眉—正文—页脚留白均衡）；1–60 字均可排下，
+  空消息/超长/敏感词/链接会礼貌拒绝；
+- **克制的色彩**：白底黑字，红色参数方程小爱心 + 黄色小短线，不出现蓝/绿等多余点缀；
 - 方向/打包可配置常量（`render.py` 顶部，也支持环境变量覆盖）：
   - `ROTATION = 90`（顺时针；只支持 `90` 或 `270`，真机方向不对就互换）；
   - `FLIP_X` / `FLIP_Y`（默认 `False`，镜像微调）；
@@ -900,11 +910,15 @@ python3 render.py --text "记得喝水，今天也要好好吃饭。" --from-lab
 # 完整自检（需要 Flask + Pillow）：渲染 + 发信/取信/下载/ack 链路
 python3 selftest.py
 
-# 同时重新生成 k8902/preview/*.png 与 firmware/res/default_love.bin
+# 同时重新生成 k8902/preview/*.png、preview/hero_shell.png、preview/with-shell/*、
+# firmware/res/default_love.bin（外壳底图可用 --shell-base 或 LOVE_SHELL_BASE 指定）
 python3 selftest.py --write-samples
 ```
 
-`preview/` 中的样例 PNG 可用来确认版式与色彩点缀；`firmware/res/default_love.bin` 即由同一渲染器生成的默认画面。
+`preview/sample_*.png` 为 480×720 平滑预览（RGB）；`preview/hero_shell.png` 与 `preview/with-shell/*_shell.png`
+是把同一批样张按比例缩放居中放进 K8902 白色外壳屏幕区域（268×342，背景填满不拉伸）后的 mockup 效果图
+（含机身、侧键与背壳的 `preview/hero_shell.png`；外壳底图来自合宙 K8902 使用手册，仅作效果示意）；
+`firmware/res/default_love.bin` 与 `sample_default` 由同一渲染器同步生成。
 
 ---
 
@@ -931,10 +945,11 @@ python3 selftest.py --write-samples
 # 另起终端：python3 app.py，然后用上面的 curl 流程发信→next→下载 172800 字节→ack→204
 ```
 
-已在本机完成的验证：`render.py --selftest` 通过；样例 `.bin` 长度 172800 且索引全部落在
-`{0,1,2,3,5,6}`；`selftest.py` 渲染与 API 全链路通过；真实启动 Flask 后用 curl 跑通
-发信（JSON/表单）→ `next` → 下载 172800 字节 → `ack` → `204`；Lua 文件通过 Lua 5.3 `luac -p` 语法检查，
-并用本地 Lua 模拟环境跑通「取信→下载→drawIndex4(172800)→ack→空闲」控制流。
+已在本机完成的验证：`render.py --selftest` 与 `selftest.py` 全部通过；新版预览为 2× 超采样平滑 RGB 图，
+断行符合标点优先与均衡要求（如「记得喝水，」/「今天也要好好吃饭。」），60 字长文 6 行均衡排下，
+样例 `.bin` 长度 172800 且索引全部落在 `{0,1,2,3,5,6}`、无串色；`selftest.py` 的 API 全链路仍通过，
+真实启动 Flask 后用 curl 跑通发信（JSON/表单）→ `next` → 下载 172800 字节 → `ack` → `204`；
+Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境跑通「取信→下载→drawIndex4(172800)→ack→空闲」控制流。
 
 ---
 
