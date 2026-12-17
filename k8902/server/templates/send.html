@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <title>写一封来自爱的信</title>
+  <style>
+    :root {
+      --paper: #fbf5ec;
+      --card: #fffdf8;
+      --ink: #3c332d;
+      --muted: #8a7c70;
+      --accent: #c9584f;
+      --accent-dark: #a9473f;
+      --accent-soft: #f8e6e1;
+      --line: #ecdfd0;
+      --ok: #3f7d58;
+      --error: #b3483f;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      background:
+        radial-gradient(circle at 12% 8%, #fdf1e2 0, transparent 40%),
+        radial-gradient(circle at 88% 92%, #f9e7e1 0, transparent 42%),
+        var(--paper);
+      color: var(--ink);
+      font-family: "Noto Serif SC", "Noto Sans CJK SC", "Source Han Serif SC",
+        "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px 40px;
+    }
+    main {
+      width: 100%;
+      max-width: 460px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 26px;
+      box-shadow: 0 18px 48px rgba(120, 86, 60, 0.10), 0 2px 6px rgba(120, 86, 60, 0.05);
+      padding: 32px 26px 26px;
+    }
+    .heart {
+      width: 30px;
+      height: 30px;
+      display: block;
+      margin: 0 auto 14px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      text-align: center;
+      font-size: 25px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+    }
+    .subtitle {
+      margin: 0 0 24px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.7;
+    }
+    .field-label {
+      display: block;
+      font-size: 13px;
+      color: var(--muted);
+      letter-spacing: 0.08em;
+      margin: 0 0 8px 4px;
+    }
+    textarea {
+      width: 100%;
+      min-height: 138px;
+      resize: vertical;
+      padding: 16px 16px 12px;
+      border: 1.5px solid var(--line);
+      border-radius: 16px;
+      background: #fffefb;
+      color: var(--ink);
+      font: inherit;
+      font-size: 20px;
+      line-height: 1.7;
+      outline: none;
+      transition: border-color .18s ease, box-shadow .18s ease;
+    }
+    textarea::placeholder { color: #c4b6a8; }
+    textarea:focus {
+      border-color: #dc9a92;
+      box-shadow: 0 0 0 4px rgba(201, 88, 79, 0.10);
+    }
+    .meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin: 8px 4px 20px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .counter.warn { color: var(--accent-dark); }
+    .labels {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 0 0 22px;
+    }
+    .chip { position: relative; cursor: pointer; }
+    .chip input {
+      position: absolute;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .chip span {
+      display: inline-block;
+      padding: 7px 13px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: #fffaf4;
+      font-size: 13px;
+      color: #6f6258;
+      transition: all .16s ease;
+      user-select: none;
+    }
+    .chip input:checked + span {
+      background: var(--accent-soft);
+      border-color: #dfa9a1;
+      color: var(--accent-dark);
+      font-weight: 600;
+    }
+    button.send {
+      width: 100%;
+      border: none;
+      border-radius: 999px;
+      padding: 15px 20px;
+      background: linear-gradient(135deg, #d4695f, #b84b43);
+      color: #fff;
+      font: inherit;
+      font-size: 17px;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+      cursor: pointer;
+      box-shadow: 0 10px 22px rgba(184, 75, 67, 0.24);
+      transition: transform .12s ease, box-shadow .12s ease, opacity .12s ease;
+    }
+    button.send:hover { transform: translateY(-1px); box-shadow: 0 12px 26px rgba(184, 75, 67, 0.28); }
+    button.send:active { transform: translateY(1px); }
+    button.send:disabled { opacity: 0.55; cursor: not-allowed; transform: none; }
+    .hint {
+      margin: 14px 4px 0;
+      text-align: center;
+      font-size: 12px;
+      color: #a49689;
+      line-height: 1.7;
+    }
+    .result {
+      display: none;
+      margin-top: 16px;
+      padding: 12px 14px;
+      border-radius: 14px;
+      font-size: 14px;
+      line-height: 1.7;
+      text-align: center;
+    }
+    .result.show { display: block; }
+    .result.ok { background: #edf5ee; color: var(--ok); border: 1px solid #cfe3d3; }
+    .result.error { background: #fbeeeb; color: var(--error); border: 1px solid #eccac4; }
+    .invalid {
+      text-align: center;
+      padding: 18px 4px 6px;
+      color: var(--muted);
+      line-height: 1.9;
+      font-size: 15px;
+    }
+    footer {
+      margin-top: 16px;
+      text-align: center;
+      font-size: 12px;
+      color: #b2a496;
+      letter-spacing: 0.04em;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <section class="card">
+      <svg class="heart" viewBox="0 0 32 30" aria-hidden="true">
+        <path fill="#c9584f" d="M16 29S1.5 19.6 1.5 9.8C1.5 4.9 5.2 1.2 10 1.2c2.7 0 5 1.3 6 3.3 1-2 3.3-3.3 6-3.3 4.8 0 8.5 3.7 8.5 8.6C30.5 19.6 16 29 16 29z"/>
+      </svg>
+      <h1>写一封来自爱的信</h1>
+      {% if valid %}
+      <p class="subtitle">一句话就好，它会出现在「{{ device_name }}」的电子工牌上。</p>
+      <form id="love-form" action="/api/v1/invites/{{ invite_token }}/messages" method="post" novalidate>
+        <label class="field-label" for="text">想说的话</label>
+        <textarea id="text" name="text" maxlength="{{ 60 }}" placeholder="例如：记得喝水，今天也要好好吃饭。" autofocus></textarea>
+        <div class="meta">
+          <span>一次只显示一封，不催回复</span>
+          <span id="counter" class="counter">0 / 60</span>
+        </div>
+
+        <span class="field-label">这封信来自</span>
+        {% set labels = ['宝贝', '自己', '漂流瓶', '女儿'] %}
+        {% if invite_label not in labels %}{% set labels = labels + [invite_label] %}{% endif %}
+        <div class="labels" role="radiogroup" aria-label="来源标签">
+          {% for label in labels %}
+          <label class="chip">
+            <input type="radio" name="from_label" value="{{ label }}" {% if label == invite_label %}checked{% endif %}>
+            <span>来自 · {{ label }}</span>
+          </label>
+          {% endfor %}
+        </div>
+
+        <button class="send" id="send-btn" type="submit">寄出这句话</button>
+        <div id="result" class="result" role="status" aria-live="polite"></div>
+      </form>
+      <p class="hint">1–60 字以内 · 不显示你的真实姓名 · 不要求回复</p>
+      {% else %}
+      <div class="invalid">
+        <p>{{ error }}</p>
+        <p>投信链接就像一把钥匙，保管好它，也别随便转发给陌生人。</p>
+      </div>
+      {% endif %}
+    </section>
+    <footer>来自爱的信 · letters-from-love</footer>
+  </main>
+
+  {% if valid %}
+  <script>
+    (function () {
+      var form = document.getElementById('love-form');
+      var text = document.getElementById('text');
+      var counter = document.getElementById('counter');
+      var button = document.getElementById('send-btn');
+      var result = document.getElementById('result');
+      var inviteToken = {{ invite_token|tojson }};
+      var maxChars = 60;
+
+      function updateCounter() {
+        var len = Array.from(text.value.trim()).length;
+        counter.textContent = len + ' / ' + maxChars;
+        counter.classList.toggle('warn', len > maxChars);
+      }
+      text.addEventListener('input', updateCounter);
+      updateCounter();
+
+      function showResult(kind, message) {
+        result.className = 'result show ' + kind;
+        result.textContent = message;
+      }
+
+      form.addEventListener('submit', function (event) {
+        event.preventDefault();
+        var content = text.value.trim();
+        var len = Array.from(content).length;
+        if (!len) {
+          showResult('error', '信里还没有字呢，写一句再寄出吧。');
+          text.focus();
+          return;
+        }
+        if (len > maxChars) {
+          showResult('error', '这封信有点长，先写 60 字以内好吗？');
+          return;
+        }
+        var selected = form.querySelector('input[name="from_label"]:checked');
+        var fromLabel = selected ? selected.value : '宝贝';
+        button.disabled = true;
+        button.textContent = '正在寄出…';
+        result.className = 'result';
+        fetch('/api/v1/invites/' + encodeURIComponent(inviteToken) + '/messages', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: content, from_label: fromLabel })
+        }).then(function (response) {
+          return response.json().catch(function () { return {}; }).then(function (data) {
+            return { ok: response.ok, status: response.status, data: data };
+          });
+        }).then(function (res) {
+          if (res.ok) {
+            showResult('ok', '已经寄出啦。TA 下次按键取信时，就会看到这句话。');
+            text.value = '';
+            updateCounter();
+          } else {
+            showResult('error', res.data.error || '寄出没有成功，请稍后再试一次。');
+          }
+        }).catch(function () {
+          showResult('error', '网络好像开小差了，请稍后再试一次。');
+        }).finally(function () {
+          button.disabled = false;
+          button.textContent = '寄出这句话';
+        });
+      });
+    })();
+  </script>
+  {% endif %}
+</body>
+</html>

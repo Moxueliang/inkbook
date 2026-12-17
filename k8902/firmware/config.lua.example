@@ -1,0 +1,18 @@
+-- 来自爱的信 · K8902 固件配置示例。
+-- 使用方法：复制本文件为同目录下的 config.lua，再按你的自建服务地址与设备令牌修改。
+-- config.lua 含设备令牌，属于私人配置；如果要公开仓库，请不要提交真实的 config.lua。
+return {
+    -- 自建服务地址，不要以 / 结尾。本地调试可用局域网 IP，例如：
+    --   http://192.168.1.20:5000
+    -- 正式部署建议使用 HTTPS 域名。
+    BASE_URL = "http://127.0.0.1:5000",
+
+    -- 服务端为该设备生成的 token（python3 app.py --list 或创建设备时可看到）。
+    -- 请求会带 Authorization: Bearer <DEVICE_TOKEN>。
+    DEVICE_TOKEN = "replace-with-device-token-from-server",
+
+    -- 可选：网络与下载超时（毫秒）及等待 4G 的秒数。
+    REQUEST_TIMEOUT_MS = 15000,
+    DOWNLOAD_TIMEOUT_MS = 30000,
+    WAIT_4G_SECONDS = 30,
+}

@@ -22,3 +22,7 @@ venv/
 # build / logs
 build/
 *.log
+
+# K8902 local runtime data and private device config
+k8902/server/data/
+k8902/firmware/config.lua

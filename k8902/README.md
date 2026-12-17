@@ -1,0 +1,340 @@
+# 合宙 K8902 电子工牌适配（v0.1 MVP）
+
+> 这是「来自爱的信」在 **合宙 K8902 电子工牌（Air8902 V0 / Air780EHM）** 上的第一个可烧录 MVP：
+> LuatOS Lua 固件负责联网取图、刷六色墨水屏并按侧键翻下一封；Python 服务端负责把来信渲染成
+> 172800 字节的 6 色 4-bit 点阵并投递到设备。
+>
+> **重要：本版本尚未在真机上烧录验证。** 屏幕方向、半字节顺序、4G/PSM+ 时序等均沿用出厂工程与官方资料推断，
+> 真机首次调试时请按「已知限制」里的方法校准。请勿把它当成已经量产验证的固件。
+
+本项目属于 [来自爱的信 · Letters from Love](../README.md)，遵循 MIT License；底层屏幕/低功耗逻辑改写自
+[openLuat/LuatOS](https://gitee.com/openLuat/LuatOS) 的 `module/Air8902/factory` 出厂工程，来源署名见 [`NOTICE.md`](../NOTICE.md)。
+
+![K8902 外壳效果图（白色外壳 + 宝贝来信）](preview/hero_shell.png)
+
+> 外壳效果图：`preview/hero_shell.png` 与 `preview/with-shell/*_shell.png` 是把 480×720 样张合成到 K8902 官方白色外壳渲染图上（外壳底图来自合宙 K8902 使用手册，仅作效果示意；屏幕内画面为我们的渲染）。纯屏幕样张仍在 `preview/sample_*.png`。
+
+---
+
+## 1. 硬件规格与引脚（已确认事实）
+
+以下信息来自 K8902 官方资料与 openLuat/LuatOS `module/Air8902/factory` @ master：
+
+| 项目 | 说明 |
+|---|---|
+| 设备 | 合宙 K8902 电子工牌（硬件版本 Air8902 V0） |
+| 主控 | Air780EHM，4G Cat.1 联网（SIM 卡），LuatOS Lua 5.3 |
+| 屏幕 | JD7601，3.7 英寸六色墨水屏；物理 **480×720 竖屏** |
+| 逻辑点阵缓冲区 | **720×480**（`panel:drawIndex4(0, 0, 720, 480, bin)`，出厂平台做竖横转换），stride **360** 字节/行 |
+| 帧大小 | `720 × 480 / 2 = 172800` 字节，4-bit 六色索引，2 像素/字节 |
+| 颜色索引 | `0x0` 黑、`0x1` 白、`0x2` 黄、`0x3` 红、`0x5` 蓝、`0x6` 绿（`0x4` 非法） |
+| 刷新 | 全刷 `panel:refresh(epd.FULL).wait()`，约 30 秒；之后 `panel:sleep(epd.SLEEP_DEEP)` |
+| 侧键 | `gpio.PWR_KEY` 低电平按下；短按（< 3 秒）取下一封，长按用于开机/唤醒 |
+| USB 检测 | `gpio.WAKEUP1`（VBUS 插入为高） |
+| 外置看门狗 | GPIO24（喂狗反相波形见 `fromlove.lua` / 出厂 `gallery.lua`） |
+
+### 引脚分配
+
+| 功能 | 引脚 | 备注 |
+|---|---|---|
+| SPI0 CS | GPIO8 | `spi.deviceSetup(0, 8, ...)`，SPI0 20 MHz Mode 0 |
+| SPI0 MOSI | GPIO9 | |
+| SPI0 SCLK | GPIO11 | |
+| 屏幕 DC | GPIO10 | |
+| 屏幕 RST | GPIO2 | |
+| 屏幕 BUSY | GPIO1 | |
+| 屏幕电源 | GPIO22 | 断电前先释放 SPI 信号脚，避免 IO 反灌 |
+| 侧键 | `gpio.PWR_KEY` | 低电平按下，内部上拉 + 40 ms 消抖 |
+| USB 检测 | `gpio.WAKEUP1` | 插入 USB 时保持常规模式，不进入 PSM+ |
+| 外置看门狗 | GPIO24 | 开机维护与 24 小时定时维护时喂狗 |
+
+低功耗沿用出厂逻辑：USB 拔出且空闲时进入 PSM+（`pm.power(pm.WORK_MODE, 3)`）；插入 USB 保持常规模式；
+24 小时维护定时器（`MAINTENANCE_TIMER = 2`）到期唤醒喂狗。
+
+---
+
+## 2. 目录结构
+
+```text
+k8902/
+├── README.md                     # 本文件
+├── firmware/                     # LuatOS Lua 设备端（Luatools 脚本目录）
+│   ├── main.lua                  # 入口：PROJECT/VERSION、fskv、pm 电源模式、require("fromlove")、sys.run()
+│   ├── fromlove.lua              # 业务模块：取信、下载、刷屏、ack、侧键、看门狗、PSM+
+│   ├── config.lua.example        # 配置示例：复制为 config.lua 并填 BASE_URL / DEVICE_TOKEN
+│   ├── libs/
+│   │   └── exepd_ist7601.lua     # 取自 openLuat/LuatOS Air8902 出厂工程（保留原始文件头与来源注释）
+│   └── res/
+│       └── default_love.bin      # 预置默认画面（172800 字节，首次开机无新信时显示）
+├── server/                       # Python 3 + Pillow + Flask 本地渲染/投递服务
+│   ├── render.py                 # 来信 → 6 色 4-bit 点阵 (.bin) + PNG 预览
+│   ├── app.py                    # Flask + SQLite 本地 MVP 服务（发信、取信、下载、ack）
+│   ├── selftest.py               # 渲染自检 + API 全链路自检；可生成样例
+│   ├── templates/send.html       # /send/<invite_token> 投递页
+│   ├── requirements.txt          # Flask>=3.0、Pillow>=10.0
+│   └── data/                     # 运行时 SQLite 与点阵文件（已 gitignore，不提交）
+└── preview/                      # 样例平滑预览 PNG（480×720）、hero_shell.png 与 with-shell/*_shell.png
+```
+
+---
+
+## 3. 设备端固件说明
+
+固件**不连接 EBOOK 平台**，也不依赖 `excloud`、`libfota3`、`httpplus`、`exmtn` 等出厂业务库，
+只使用 Air780EHM 固件内置 API：`sys`、`http`、`json`、`socket`、`pm`、`fskv`、`gpio`、`hmeta`、`epd`、`spi`、`mcu`、`io`、`os`。
+
+### 启动 / 取信流程
+
+1. 正常开机、维护唤醒或 PSM+ 侧键唤醒后，`main.lua` 初始化 `fskv` 与常规电源模式并进入 `fromlove.lua`。
+2. 开机 / 维护时执行一次喂狗并启动 24 小时维护定时器；`mobile.flymode(0, false)` 打开 4G。
+3. 正常开机或侧键短按唤醒时：
+   - `GET {BASE_URL}/api/v1/devices/{imei}/next`，带 `Authorization: Bearer {DEVICE_TOKEN}`；
+   - 若返回 `200` 且 JSON 中有 `image_url`：下载 `{BASE_URL}{image_url}` 到 `/ram/love_picture.bin`，
+     校验文件大小必须为 **172800** 字节；
+   - 复用出厂同款绘制逻辑：`epd.open(epd.MODEL_JD7601, ...)` → `panel:init()` →
+     `panel:drawIndex4(0, 0, 720, 480, bin)` → `panel:refresh(epd.FULL).wait()` →
+     `panel:sleep(epd.SLEEP_DEEP)`；
+   - 显示成功后：`POST {BASE_URL}/api/v1/devices/{imei}/messages/{message_id}/ack`；
+   - `204`（无新信）、网络失败、图片大小不对或绘制失败：**保持屏幕现有画面**，只打日志，不刷屏。
+4. 首次开机且从未显示过画面（`fskv` 中无 `love_has_image`）时，尝试显示 `res/default_love.bin`
+   预置默认画面；找不到默认 bin 时跳过并记日志。
+5. 空闲且 USB 未插入时进入 PSM+ 低功耗；插入 USB 保持常规模式，侧键短按仍可取下一封。
+6. 24 小时维护唤醒只喂狗、重置定时器，不主动取信。
+
+设备 ID 使用 `hmeta.devid()`（IMEI）。`fromlove.lua` 在缺少 `config.lua` 或配置不完整时会打印清晰日志并跳过取信，
+仍可正常显示默认画面和进入低功耗，不会崩溃重启。
+
+### 配置
+
+```bash
+cd k8902/firmware
+cp config.lua.example config.lua
+# 编辑 config.lua：BASE_URL、DEVICE_TOKEN
+```
+
+`config.lua` 字段：
+
+- `BASE_URL`：自建服务地址，不要以 `/` 结尾，例如 `http://192.168.1.20:5000` 或 `https://love.example.com`；
+- `DEVICE_TOKEN`：服务端为该设备生成的设备令牌（`python3 app.py --list` 或创建设备时打印）；
+- `REQUEST_TIMEOUT_MS`、`DOWNLOAD_TIMEOUT_MS`、`WAIT_4G_SECONDS`：可选超时参数。
+
+> `config.lua` 包含设备令牌，属于私人配置，已加入 `.gitignore`，请不要提交真实 token。
+
+### Luatools 烧录步骤（未真机验证，按出厂流程整理）
+
+1. 安装并打开合宙 Luatools，准备 **Air780EHM V2058 114** 底包（出厂固件要求，`fromlove.lua` 会断言 `epd.MODEL_JD7601`）；
+2. 新建/打开项目，脚本目录选择 `k8902/firmware`，入口文件为 `main.lua`；
+3. 确认项目中包含 `main.lua`、`fromlove.lua`、`libs/exepd_ist7601.lua`、`res/default_love.bin`
+   以及你复制出来的 `config.lua`（Luatools 会把它们按相对路径放入设备的 `/luadb/`，
+   默认画面路径即 `/luadb/res/default_love.bin`）；
+4. 插入 SIM 卡；先插 USB 连接电脑（USB 在线时设备保持常规模式，方便看日志、不会被 PSM+ 打断）；
+5. 按 Luatools 提示选择串口/烧录脚本区并下载，烧录后重启或按侧键开机；
+6. 打开 Luatools 日志，确认看到 `fromlove boot ...`、`watchdog feed pulse sent`、4G 就绪及取信日志。
+   更详细的底包选择/下载选项以出厂工程 `openLuat/LuatOS` 的 `module/Air8902/factory/readme.md` 与 Luatools 提示为准。
+
+---
+
+## 4. 服务端（本地 MVP）
+
+### 环境
+
+- Python 3（建议 3.10+）、标准库 `sqlite3`；
+- Pillow（本机已有 12.3；正文字体默认楷体 AR PL UKai，回退 Noto Serif CJK SC，见第 5 节）；
+- Flask（`requirements.txt` 已列）。
+
+```bash
+cd k8902/server
+python3 -m pip install -r requirements.txt   # 如受系统 PEP 668 限制，请用虚拟环境或 pip --user/--target
+python3 app.py                               # 默认 http://127.0.0.1:5000
+```
+
+启动时若数据库为空，会自动创建一个示例设备与投信链接，并在控制台打印：
+
+```text
+device_id:    860000000000001        # 示例 IMEI；真机请用 --create-device <真实IMEI>
+device_token: dev_xxx
+invite_token: inv_xxx
+投信页面:     http://127.0.0.1:5000/send/inv_xxx
+```
+
+常用参数：
+
+```bash
+python3 app.py --host 0.0.0.0 --port 5000          # 允许局域网设备访问
+python3 app.py --data-dir /path/to/data            # 指定 SQLite 与图片目录
+python3 app.py --list                              # 查看本地设备/投信链接（含 token，仅本地调试）
+python3 app.py --create-device 861234567890123 --name 我的工牌 --label 宝贝
+```
+
+环境变量：`LOVE_DATA_DIR`、`LOVE_FONT`、`LOVE_UI_FONT`、`LOVE_HOST`、`LOVE_PORT`、`LOVE_PUBLIC_URL`、`LOVE_DEBUG`、
+`LOVE_ROTATION`、`LOVE_FLIP_X`、`LOVE_FLIP_Y`、`LOVE_NIBBLE_ORDER`、`LOVE_SHELL_BASE`。
+
+### API（docs/03 的 MVP 子集）
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|---|---|---|---|
+| GET | `/send/<invite_token>` | 无 | 极简投递页（手机浏览器打开即可发信） |
+| POST | `/api/v1/invites/<invite_token>/messages` | 无（凭邀请码） | JSON 或表单：`{"text": "记得喝水", "from_label": "宝贝"}`；1–60 字、简单敏感词/链接校验；返回 `201` + `message_id` |
+| GET | `/api/v1/devices/<device_id>/next` | `Authorization: Bearer <device_token>` | 取最早一条待显示消息；无消息返回 `204`；响应含 `message_id`、`image_url`、`image_bytes` 等 |
+| GET | `/api/v1/images/<message_id>.bin` | `Authorization: Bearer <device_token>` | 下载该消息的 172800 字节点阵（只允许消息所属设备的 token） |
+| POST | `/api/v1/devices/<device_id>/messages/<message_id>/ack` | `Authorization: Bearer <device_token>` | 确认已显示；幂等；可带 `shown_at`、`shown_seconds` |
+
+其他：`GET /` 服务说明页、`GET /healthz` 健康检查。
+
+说明：设备 token 与投信 invite token 分离；点阵下载也要求设备 token，避免仅凭消息 ID 读到内容。
+这仍是本地 MVP：**不含生产级鉴权、多用户/账号、漂流瓶审核后台、限流、HTTPS 终止、定时信与过期清理**。
+
+### curl 发信 / 取信示例
+
+```bash
+BASE=http://127.0.0.1:5000
+INVITE=inv_xxx
+IMEI=860000000000001
+TOKEN=dev_xxx
+
+# 1) 发一封信（JSON）
+curl -s -X POST "$BASE/api/v1/invites/$INVITE/messages" \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"记得喝水，今天也要好好吃饭。","from_label":"宝贝"}'
+
+# 也可以直接表单提交（投递页在无 JS 时也走这个接口）
+curl -s -X POST "$BASE/api/v1/invites/$INVITE/messages" \
+  --data-urlencode 'text=今天也要开心' --data-urlencode 'from_label=女儿'
+
+# 2) 设备取下一封（无消息时 204）
+curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/v1/devices/$IMEI/next"
+
+# 3) 下载点阵到本地检查（应为 172800 字节）
+curl -s -H "Authorization: Bearer $TOKEN" -o /tmp/love.bin \
+  "$BASE/api/v1/images/<message_id>.bin"
+ls -l /tmp/love.bin
+
+# 4) 设备确认已显示
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"shown_seconds":30}' \
+  "$BASE/api/v1/devices/$IMEI/messages/<message_id>/ack"
+
+# 5) 再看下一封，应为 204
+curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" \
+  "$BASE/api/v1/devices/$IMEI/next"
+```
+
+---
+
+## 5. 渲染器（`server/render.py`）
+
+- 画布：物理 **480×720 竖屏**设计，再按配置旋转成 **720×480** 逻辑缓冲区；
+- 颜色索引：黑 `0`、白 `1`、黄 `2`、红 `3`、蓝 `5`、绿 `6`（`0x4` 不会出现）；
+- 打包：4-bit，两像素/字节，stride 360 字节，输出固定 **172800 字节**；
+- **视觉方向：水墨信笺 / 国画风**：宣纸白底、墨黑字、大量留白；顶部来源做成落款样式——朱红小印「信」+
+  `来自 · 宝贝/自己/漂流瓶/女儿`（去掉西式红心与黄色短线）；页脚小字 `来自爱的信 · letters-from-love` +
+  小印「爱」；底部淡墨远山、云气留白、墨绿竹叶与淡青水纹，右上角一笔很淡的水墨圆相；
+  色彩以墨黑为主，只少量朱红（印章）/墨绿（竹叶）/淡青（水纹），不出现黄色；
+- **2× 超采样与双轨输出**：预览 PNG 用 960×1440 RGB 画布 2× 超采样绘制 + `LANCZOS` 缩到 480×720，
+  允许平滑灰阶/淡墨过渡表现水墨；`.bin` 中文字、印章、竹叶、水纹等清晰元素由 2× 图按调色板混合线段做
+  最近色阈值映射（边缘清晰、不抖动），远山/云气用 8×8 有序点阵的疏密表现浓淡，不做随机噪点，
+  保证只产生合法 6 色索引且帧长固定 172800 字节；
+- **字体与层级**：正文默认 **楷体 AR PL UKai CN** `/usr/share/fonts/truetype/arphic/ukai.ttc`，
+  缺失时回退 **Noto Serif CJK SC**（Medium → Regular），再回退 Noto Sans CJK；
+  顶部落款标签用楷体/宋体 24px，页脚小字用 Noto Serif CJK 16px，印章用 Noto Serif CJK SemiBold 白文；
+  可用 `LOVE_FONT` 覆盖正文字体、`LOVE_UI_FONT` 覆盖页眉页脚/印章字体，
+  全部找不到时会给出包含路径与环境变量名的清晰错误；
+- **中文排版**：按 `，。！？；：、` 等标点切句，优先让断行落在标点处并均衡合并成 1–3 行；
+  单句过长时按行宽均衡拆分，避免行首标点、孤字成行，避免拆开「好好吃饭」「不要太努力」等常用短语与叠词；
+  行高 1.55 倍，正文整体在画布中部垂直居中（页眉—正文—页脚留白均衡）；1–60 字均可排下，
+  空消息/超长/敏感词/链接会礼貌拒绝；
+- 方向/打包可配置常量（`render.py` 顶部，也支持环境变量覆盖）：
+  - `ROTATION = 90`（顺时针；只支持 `90` 或 `270`，真机方向不对就互换）；
+  - `FLIP_X` / `FLIP_Y`（默认 `False`，镜像微调）；
+  - `NIBBLE_ORDER = "high_first"`（`high_first` / `low_first`，每字节左右像素顺序）。
+
+> 真机未验证，若屏幕上的文字方向不对：先改 `ROTATION` 90 ↔ 270；若仍镜像/倒置，再试 `FLIP_X` / `FLIP_Y`；
+> 若颜色错乱成相邻色块，优先检查 `NIBBLE_ORDER`。改完重新渲染/发信即可。
+
+### 生成样例与自检
+
+```bash
+cd k8902/server
+
+# 仅渲染自检（需要 Pillow）
+python3 render.py --selftest
+
+# 渲染单条并输出 .bin + 480×720 预览 + 720×480 缓冲区预览
+python3 render.py --text "记得喝水，今天也要好好吃饭。" --from-label 宝贝 \
+  --out-bin /tmp/love.bin --out-png /tmp/love.png --out-buffer-png /tmp/love_buf.png
+
+# 完整自检（需要 Flask + Pillow）：渲染 + 发信/取信/下载/ack 链路
+python3 selftest.py
+
+# 同时重新生成 k8902/preview/*.png、preview/hero_shell.png、preview/with-shell/*、
+# firmware/res/default_love.bin（外壳底图可用 --shell-base 或 LOVE_SHELL_BASE 指定）
+python3 selftest.py --write-samples
+```
+
+`preview/sample_*.png` 为 480×720 平滑预览（RGB）；`preview/hero_shell.png` 与 `preview/with-shell/*_shell.png`
+是把同一批样张按比例缩放居中放进 K8902 白色外壳屏幕区域（268×342，背景填满不拉伸）后的 mockup 效果图
+（含机身、侧键与背壳的 `preview/hero_shell.png`；外壳底图来自合宙 K8902 使用手册，仅作效果示意）；
+`firmware/res/default_love.bin` 与 `sample_default` 由同一渲染器同步生成。
+
+---
+
+## 6. 端到端验证流程（发信 → 侧键取信 → 刷屏）
+
+1. 启动服务端：`cd k8902/server && python3 app.py --host 0.0.0.0 --port 5000`；
+2. 取得真机 IMEI（设备包装、Luatools 日志或 `AT+CGSN`，也可先在设备日志里看 `hmeta.devid()`），
+   执行 `python3 app.py --create-device <真机IMEI> --name 我的工牌 --label 宝贝`，记下 `device_token` 与投信链接；
+   - 如果只想先用示例设备/curl 模拟，直接用启动时自动生成的 `860000000000001` 与 token；
+3. 在电脑/手机上打开 `http://<服务器局域网IP>:5000/send/<invite_token>`，写一句 1–60 字的信并选择来源标签，点「寄出这句话」；
+4. 固件侧：复制 `config.lua.example` 为 `config.lua`，填 `BASE_URL = "http://<服务器局域网IP>:5000"` 与 `DEVICE_TOKEN`，
+   按 Luatools 步骤烧录；插 USB 上电，观察日志出现 `fromlove boot` 与 `watchdog feed pulse sent`；
+5. **侧键短按**（或断电重启）触发取信：设备应依次打印 `download 200`、`displayed love message ...`、`ack ok ...`，
+   墨水屏约 30 秒完成全刷；
+6. 服务端侧验证：`python3 app.py --list` 或查看数据库，消息状态应为 `acked`；再次 `curl .../next` 返回 `204`；
+   再发一封 → 再短按侧键 → 屏幕更新为下一封；
+7. 无新信（`204`）或网络失败时短按，屏幕保持原画面不变；拔出 USB 空闲后设备进入 PSM+，再短按侧键应唤醒取信。
+
+本地无真机时的完整模拟验证（已执行通过）：
+
+```bash
+cd k8902/server
+python3 selftest.py --write-samples
+# 另起终端：python3 app.py，然后用上面的 curl 流程发信→next→下载 172800 字节→ack→204
+```
+
+已在本机完成的验证：`render.py --selftest` 与 `selftest.py` 全部通过；预览为 2× 超采样平滑水墨灰阶 RGB 图，
+正文用楷体（ukai.ttc），断行符合标点优先与均衡要求（如「记得喝水，」/「今天也要好好吃饭。」），
+60 字长文 6 行均衡排下；样例 `.bin` 长度 172800 且索引全部落在 `{0,1,2,3,5,6}`，
+黄色索引为 0，朱红/墨绿/淡青只出现在印章/竹叶/水纹区域，远山点阵疏密在 3%–35% 之间；
+`selftest.py` 的 API 全链路仍通过，
+真实启动 Flask 后用 curl 跑通发信（JSON/表单）→ `next` → 下载 172800 字节 → `ack` → `204`；
+Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境跑通「取信→下载→drawIndex4(172800)→ack→空闲」控制流。
+
+---
+
+## 7. 已知限制与未验证项
+
+- **未上真机**：以上流程在 x86 Linux 上用模拟环境与 Flask 自测通过，没有 K8902 实机烧录验证。
+- **显示方向/打包**：`ROTATION`、`FLIP_X/FLIP_Y`、`NIBBLE_ORDER` 基于出厂逻辑推断，真机可能需按上文调整一次；
+  全刷约 30 秒为资料值，未实测。
+- **无 OTA / 电量上报**：v0.1 不接 `libfota3`、`excloud` 或 EBOOK 平台，也不上报电池电压；升级靠 Luatools 重新烧录脚本。
+  固件已包含上游 `libs/exepd_ist7601.lua`，但 v0.1 只用固件内置 `epd` 全刷接口，未启用 Fast 双相快刷。
+- **无漂流瓶后台 / 多用户**：服务端是本地 M1/MVP 子集，没有账号体系、漂流瓶先审后发、举报、限流、消息过期与
+  生产级鉴权、HTTPS 终止；投递页链接泄露等同于发信权限，请只在可信网络/自托管环境演示。
+- **电池与 PSM+ 行为**：完全沿用出厂 `gallery.lua` 的侧键、USB 检测、PSM+ 进入/超时与 24 小时维护喂狗逻辑，
+  未针对「每天多封信」做新的续航标定；真实续航、外置看门狗时序待真机确认。
+- **配置方式**：`BASE_URL` 与 `DEVICE_TOKEN` 编译在 `config.lua` 中，修改后需重新烧录脚本；不支持设备端动态配对/配网。
+- **HZFont / 多级色彩**：未确认 K8902 是否支持硬件字库或厂商多级色彩方案；本实现使用 6 色 4-bit 索引位图。
+- 如真机 4G 无法直连本地 HTTP 服务，请把 `BASE_URL` 换成设备可访问的局域网地址或 HTTPS 地址，并确认 SIM 卡流量可用。
+
+---
+
+## 8. 署名与许可
+
+- 创意、产品文档与投递端设计来自「来自爱的信」(Letters from Love)：
+  https://gitee.com/paulmark/letters-from-love ，作者 paulmark（熊子峰），MIT License；
+- 固件底层屏幕/低功耗/看门狗逻辑与 `libs/exepd_ist7601.lua` 来自
+  [openLuat/LuatOS](https://gitee.com/openLuat/LuatOS) `module/Air8902/factory` @ master，版权归 openLuat/LuatOS 原作者，
+  请同时遵守上游项目许可；原始文件头注释保留在 `libs/exepd_ist7601.lua` 中；
+- 本项目新增适配代码按 MIT License 发布，详见仓库根目录 [`LICENSE`](../LICENSE) 与 [`NOTICE.md`](../NOTICE.md)。
+
+> 本适配是社区开源实现，不是合宙官方产品；请勿声称是官方固件。
