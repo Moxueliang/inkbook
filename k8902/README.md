@@ -10,7 +10,9 @@
 本项目属于 [来自爱的信 · Letters from Love](../README.md)，遵循 MIT License；底层屏幕/低功耗逻辑改写自
 [openLuat/LuatOS](https://gitee.com/openLuat/LuatOS) 的 `module/Air8902/factory` 出厂工程，来源署名见 [`NOTICE.md`](../NOTICE.md)。
 
-![K8902 预览：宝贝来信](preview/sample_baobei.png)
+![K8902 外壳效果图（白色外壳 + 宝贝来信）](preview/hero_shell.png)
+
+> 外壳效果图：`preview/hero_shell.png` 与 `preview/with-shell/*_shell.png` 是把 480×720 样张合成到 K8902 官方白色外壳渲染图上（外壳底图来自合宙 K8902 使用手册，仅作效果示意；屏幕内画面为我们的渲染）。纯屏幕样张仍在 `preview/sample_*.png`。
 
 ---
 
@@ -257,6 +259,8 @@ python3 selftest.py --write-samples
 ```
 
 `preview/` 中的样例 PNG 可用来确认版式与色彩点缀；`firmware/res/default_love.bin` 即由同一渲染器生成的默认画面。
+
+`preview/with-shell/*_shell.png` 是同一批样张合成进 K8902 白色外壳后的最终效果示意（含机身、侧键与背壳的 `preview/hero_shell.png`）；外壳底图来自合宙 K8902 使用手册，仅作 mockup 使用。
 
 ---
 
