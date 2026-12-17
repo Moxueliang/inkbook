@@ -7,15 +7,15 @@
 - 帧大小：720×480/2 = 172800 字节，两像素/字节。
 - 颜色索引：0 黑、1 白、2 黄、3 红、5 蓝、6 绿（0x4 非法）。
 
-版式与预览：
-- 设计画布 480×720，先在 960×1440 的 2× 画布上用 RGB 绘制文字与装饰，
-  再用 LANCZOS 缩回 480×720，得到平滑的预览 PNG；
-- 正文默认使用 Noto Serif CJK SC（Medium → Regular，可用 LOVE_FONT 覆盖），
-  页眉/页脚用 Noto Sans CJK（Medium/Regular，可用 LOVE_UI_FONT 覆盖）；
-- 中文按标点切句并均衡排成 1–3 行（长句再按行宽均衡拆分），
-  避免行首标点、孤字成行和把「好好吃饭」这类短语硬拆到两行；
-- 输出 .bin 时把平滑图按调色板混合线段做最近颜色映射，只产生合法 6 色索引，
-  不做抖动，避免噪点。
+视觉方向（水墨信笺 / 国画风）：
+- 宣纸白底、墨黑文字、大量留白；正文默认楷体（AR PL UKai CN），回退宋体 Noto Serif CJK SC，
+  可用 LOVE_FONT 覆盖；
+- 顶部来源做成落款样式：朱红小印章「信」+「来自 · 宝贝」；页脚小字 + 小印「爱」，不再是西式红心+黄线；
+- 底部淡墨远山 + 云气 + 水纹 + 竹叶，右上角一笔很淡的水墨圆相；颜色以墨黑为主，只少量朱红、墨绿、淡青；
+- 预览 PNG 允许平滑灰阶表现水墨（2× 超采样 + LANCZOS）；.bin 仍只用合法 6 色索引：
+  文字/印章/竹叶/水纹等清晰元素按调色板最近色阈值映射，淡墨远山用 8×8 有序点阵疏密表现浓淡，
+  不做随机抖动，保证文字边缘清晰、没有噪点；
+- 中文按标点切句并均衡排成 1–3 行（长句再按行宽均衡拆分），避免行首标点、孤字成行和拆开常用短语。
 
 注意：本文件没有在真机上验证过。真机上若文字方向不对，改下面的
 ROTATION / FLIP_X / FLIP_Y（或设置环境变量 LOVE_ROTATION 等）即可；
@@ -45,13 +45,9 @@ STRIDE = BUFFER_WIDTH // 2                        # 360 字节/行
 # ---------------------------------------------------------------------------
 # 真机方向/打包配置（可改常量，也可用环境变量临时覆盖）
 # ---------------------------------------------------------------------------
-# ROTATION：顺时针旋转角度，把 480×720 竖屏设计图转成 720×480 缓冲区。
-# 只支持 90 或 270；真机若显示方向不对，把 90 改成 270 试试。
 ROTATION = 90
-# 若旋转后仍出现镜像/倒置，可再打开 FLIP_X / FLIP_Y 微调。
 FLIP_X = False
 FLIP_Y = False
-# 每字节内两个像素的写入顺序："high_first"（高半字节是左边像素）或 "low_first"。
 NIBBLE_ORDER = "high_first"
 
 # ---------------------------------------------------------------------------
@@ -66,82 +62,107 @@ COLOR_INDEX = {
     "green": 6,
 }
 VALID_INDICES = frozenset(COLOR_INDEX.values())
-# 0x4 是保留/非法索引，绝不能出现在输出里。
 
-# 屏幕六色在预览中的近似 RGB（真机颜色由面板决定）。
+# 预览调色板（真机颜色由墨水屏面板决定）
 PALETTE_RGB = {
-    0: (30, 28, 26),     # 黑
-    1: (250, 247, 240),  # 白（微暖纸白）
-    2: (229, 182, 54),   # 黄
-    3: (197, 62, 54),    # 红
-    5: (66, 106, 160),   # 蓝（克制备用）
-    6: (70, 132, 94),    # 绿（克制备用）
+    0: (32, 30, 27),     # 墨黑
+    1: (247, 242, 231),  # 宣纸白
+    2: (214, 170, 78),   # 黄（备用，默认版式不启用）
+    3: (184, 58, 45),    # 朱红（印章）
+    5: (112, 139, 143),  # 淡青（水纹）
+    6: (84, 112, 82),    # 墨绿（竹叶）
 }
-# 兼容旧命名
 PREVIEW_RGB = PALETTE_RGB
 WHITE_INDEX = COLOR_INDEX["white"]
+INK_INDEX = COLOR_INDEX["black"]
+YELLOW_INDEX = COLOR_INDEX["yellow"]
+RED_INDEX = COLOR_INDEX["red"]
+BLUE_INDEX = COLOR_INDEX["blue"]
+GREEN_INDEX = COLOR_INDEX["green"]
 COVERAGE_THRESHOLD = 0.5
+
+PAPER_RGB = PALETTE_RGB[WHITE_INDEX]
+INK_RGB = PALETTE_RGB[INK_INDEX]
+RED_RGB = PALETTE_RGB[RED_INDEX]
+BLUE_RGB = PALETTE_RGB[BLUE_INDEX]
+GREEN_RGB = PALETTE_RGB[GREEN_INDEX]
 
 MAX_TEXT_CHARS = 60
 MAX_LABEL_CHARS = 12
 
 # ---------------------------------------------------------------------------
-# 字体
+# 字体：正文楷体→宋体→Sans；页眉/页脚/印章用宋体清晰小字
 # ---------------------------------------------------------------------------
-DEFAULT_BODY_FONT = "/usr/share/fonts/opentype/noto/NotoSerifCJK-Medium.ttc"
+DEFAULT_BODY_FONT = "/usr/share/fonts/truetype/arphic/ukai.ttc"
 BODY_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/arphic/ukai.ttc",
     "/usr/share/fonts/opentype/noto/NotoSerifCJK-Medium.ttc",
     "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
     "/usr/share/fonts/opentype/noto/NotoSerifCJK-SemiBold.ttc",
     "/usr/share/fonts/truetype/noto/NotoSerifCJK-Medium.ttc",
     "/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
-    # 找不到 Serif 时回退到现有 Sans 逻辑
+    # 找不到楷体/宋体时回退到 Sans
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Medium.ttc",
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
 )
-DEFAULT_UI_FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc"
 HEADER_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/arphic/ukai.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Medium.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/noto/NotoSansCJK-Medium.ttc",
-    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
 )
 FOOTER_FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Medium.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
-    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/noto/NotoSansCJK-Medium.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/arphic/ukai.ttc",
 )
-UI_FONT_CANDIDATES = HEADER_FONT_CANDIDATES
+SEAL_FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-SemiBold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Medium.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+)
+DEFAULT_UI_FONT = "/usr/share/fonts/opentype/noto/NotoSerifCJK-Medium.ttc"
 
 # ---------------------------------------------------------------------------
 # 版式参数（基于 480×720 竖屏画布，绘制时乘 SUPERSAMPLE）
 # ---------------------------------------------------------------------------
 HEADER_CENTER_Y = 78
-ACCENT_CENTER_Y = 111
-ACCENT_WIDTH = 40
-ACCENT_HEIGHT = 3
-FOOTER_CENTER_Y = 668
-FOOTER_FONT_SIZE = 17
+HEADER_SEAL_SIZE = 26
+HEADER_SEAL_CHAR = "信"
 HEADER_FONT_SIZES = (24, 23, 22, 21, 20, 19, 18, 17, 16)
+FOOTER_CENTER_Y = 674
+FOOTER_FONT_SIZE = 16
+FOOTER_SEAL_SIZE = 17
+FOOTER_SEAL_CHAR = "爱"
 
-BODY_MARGIN_X = 50
-BODY_MAX_WIDTH = DESIGN_WIDTH - 2 * BODY_MARGIN_X  # 380
-BODY_TOP = 148
-BODY_BOTTOM = 632
-BODY_CENTER_Y = 386.0
-BODY_MAX_HEIGHT = BODY_BOTTOM - BODY_TOP  # 484
+BODY_MARGIN_X = 54
+BODY_MAX_WIDTH = DESIGN_WIDTH - 2 * BODY_MARGIN_X  # 372
+BODY_TOP = 140
+BODY_BOTTOM = 548
+BODY_CENTER_Y = 350.0
+BODY_MAX_HEIGHT = BODY_BOTTOM - BODY_TOP  # 408
 BODY_MAX_LINES = 6
-BODY_MAX_SIZE = 64
+BODY_MAX_SIZE = 68
 BODY_MIN_SIZE = 22
 BODY_SIZE_STEP = 2
 PUNCT_LAYOUT_MIN_SIZE = 32
 LINE_HEIGHT_RATIO = 1.55
+
+# 水墨装饰区域
+MOUNTAIN_TOP = 552
+MOUNTAIN_BOTTOM = 656
+ENSO_CENTER = (402.0, 158.0)
+ENSO_RADIUS = 34.0
 
 # ---------------------------------------------------------------------------
 # 中文排版规则
@@ -186,6 +207,19 @@ _font_cache: dict[tuple[str, str, int, int], ImageFont.FreeTypeFont] = {}
 _face_index_cache: dict[str, int] = {}
 _resolved_font_path_cache: dict[str, Path] = {}
 _rgb_index_cache: dict[int, int] = {}
+_wash_cache: dict[str, object] = {}
+
+# 8×8 Bayer 有序点阵阈值（用于远山淡墨疏密）
+_BAYER8 = (
+    (0, 32, 8, 40, 2, 34, 10, 42),
+    (48, 16, 56, 24, 50, 18, 58, 26),
+    (12, 44, 4, 36, 14, 46, 6, 38),
+    (60, 28, 52, 20, 62, 30, 54, 22),
+    (3, 35, 11, 43, 1, 33, 9, 41),
+    (51, 19, 59, 27, 49, 17, 57, 25),
+    (15, 47, 7, 39, 13, 45, 5, 37),
+    (63, 31, 55, 23, 61, 29, 53, 21),
+)
 
 
 class RenderError(ValueError):
@@ -200,7 +234,6 @@ class FontError(RuntimeError):
 # 文本与标签规范化
 # ---------------------------------------------------------------------------
 def normalize_text(raw: object) -> str:
-    """清理来信正文，保留段内换行；空消息返回空字符串。"""
     if not isinstance(raw, str):
         return ""
     text = raw.replace("\r\n", "\n").replace("\r", "\n")
@@ -216,7 +249,6 @@ def normalize_text(raw: object) -> str:
 
 
 def normalize_label(raw: object, default: str = "爱你的人") -> str:
-    """清理来源标签；空标签用 default，超长时温和截断。"""
     if not isinstance(raw, str):
         return default
     label = " ".join(raw.replace("\u3000", " ").split())
@@ -229,7 +261,6 @@ def normalize_label(raw: object, default: str = "爱你的人") -> str:
 
 
 def validate_text(raw: object) -> str:
-    """校验并返回清理后的正文；不合规时抛出礼貌的中文 RenderError。"""
     text = normalize_text(raw)
     if not text:
         raise RenderError("信里还没有字呢，写一句再寄出吧。")
@@ -239,8 +270,20 @@ def validate_text(raw: object) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 字体与画布
+# 字体解析
 # ---------------------------------------------------------------------------
+def _role_candidates(role: str) -> tuple[str, ...]:
+    if role == "body":
+        return BODY_FONT_CANDIDATES
+    if role == "header":
+        return HEADER_FONT_CANDIDATES
+    if role == "footer":
+        return FOOTER_FONT_CANDIDATES
+    if role == "seal":
+        return SEAL_FONT_CANDIDATES
+    raise RenderError(f"未知字体角色：{role}")
+
+
 def _resolve_font_path(role: str = "body") -> Path:
     cached = _resolved_font_path_cache.get(role)
     if cached is not None:
@@ -253,37 +296,27 @@ def _resolve_font_path(role: str = "body") -> Path:
         if not path.is_file():
             raise FontError(
                 f"{env_name} 指定的字体不存在：{path}。"
-                f"请检查环境变量 {env_name}，或安装 Noto Serif/Sans CJK 字体。"
+                f"请检查环境变量 {env_name}，或安装楷体 ukai / Noto Serif CJK / Noto Sans CJK 字体。"
             )
         _resolved_font_path_cache[role] = path
         return path
 
-    if role == "body":
-        candidates = BODY_FONT_CANDIDATES
-    elif role == "footer":
-        candidates = FOOTER_FONT_CANDIDATES
-    else:
-        candidates = HEADER_FONT_CANDIDATES
-    for candidate in candidates:
+    for candidate in _role_candidates(role):
         path = Path(candidate)
         if path.is_file():
             _resolved_font_path_cache[role] = path
             return path
 
-    if role != "body":
-        # UI 字体缺失时退回正文衬线字体，保证仍能渲染
+    if role in ("header", "footer", "seal"):
+        # 界面字体缺失时退回正文字体
         try:
             return _resolve_font_path("body")
         except FontError:
             pass
-        raise FontError(
-            "找不到界面字体（Noto Sans CJK）。请安装 fonts-noto-cjk，"
-            "或设置环境变量 LOVE_UI_FONT=/path/to/font.ttc。"
-        )
 
     raise FontError(
-        "找不到中文字体。请安装 fonts-noto-cjk"
-        f"（默认优先 {DEFAULT_BODY_FONT}，缺失时回退 Noto Sans CJK），"
+        "找不到中文字体。请安装 AR PL UKai 楷体或 fonts-noto-cjk"
+        f"（默认优先 {DEFAULT_BODY_FONT}，其次 Noto Serif CJK SC，再回退 Noto Sans CJK），"
         "或设置环境变量 LOVE_FONT=/path/to/font.ttc。"
     )
 
@@ -304,7 +337,7 @@ def _pick_face_index(path: Path) -> int:
             break
         family = probe.getname()[0] or ""
         tokens = family.replace("-", " ").split()
-        if "SC" in tokens or "Simplified" in family:
+        if "SC" in tokens or "CN" in tokens or "Simplified" in family:
             selected = idx
             break
     _face_index_cache[key] = selected
@@ -331,11 +364,12 @@ def get_font(size: int, role: str = "body") -> ImageFont.FreeTypeFont:
 
 
 def font_info() -> dict:
-    """返回当前正文/页眉/页脚实际使用的字体路径（供自检与排查）。"""
+    """返回正文/页眉/页脚/印章实际使用的字体路径（供自检与排查）。"""
     return {
         "body": str(_resolve_font_path("body")),
         "header": str(_resolve_font_path("header")),
         "footer": str(_resolve_font_path("footer")),
+        "seal": str(_resolve_font_path("seal")),
     }
 
 
@@ -344,10 +378,6 @@ def _palette_bytes() -> list[int]:
     for idx in range(256):
         palette.extend(PALETTE_RGB.get(idx, (255, 0, 255)))
     return palette
-
-
-def _new_canvas() -> Image.Image:
-    return Image.new("RGB", (CANVAS_WIDTH, CANVAS_HEIGHT), PALETTE_RGB[WHITE_INDEX])
 
 
 # ---------------------------------------------------------------------------
@@ -363,7 +393,6 @@ class BodyLayout:
 
 
 def split_clauses(paragraph: str) -> list[str]:
-    """按逗号/句号等标点切分为短句，标点和后续闭合引号归入前一句。"""
     clauses: list[str] = []
     start = 0
     i = 0
@@ -371,7 +400,6 @@ def split_clauses(paragraph: str) -> list[str]:
     while i < n:
         ch = paragraph[i]
         is_break = ch in CLAUSE_BREAKS
-        # 避免把 3.14 这样的数字拆开
         if (
             is_break
             and ch in ",."
@@ -386,13 +414,11 @@ def split_clauses(paragraph: str) -> list[str]:
         j = i + 1
         while j < n and (paragraph[j] in CLAUSE_BREAKS or paragraph[j] in CLOSING_PUNCT):
             j += 1
-        # 把标点后的空白留在上一句末尾，拼接同行时保留自然间隔
         k = j
         while k < n and paragraph[k].isspace():
             k += 1
         piece = paragraph[start:k].lstrip()
         if piece.strip():
-            # 保留行内/句后的空格，拼接同一行的短句时不会丢掉英文单词间距
             clauses.append(piece)
         start = k
         i = k
@@ -406,7 +432,6 @@ def _combine_paragraph_options(
     paragraph_options: list[dict[int, tuple[float, list[str]]]],
     max_lines: int,
 ) -> list[str] | None:
-    """在段与段之间分配总行数，保证总行数不超过 max_lines。"""
     combined: dict[int, tuple[float, list[str]]] = {0: (0.0, [])}
     for options in paragraph_options:
         new_combined: dict[int, tuple[float, list[str]]] = {}
@@ -447,7 +472,6 @@ def _clause_options(
                 line_info[(i, j)] = (text, width)
             else:
                 break
-    # 每个短句至少要能单独放下一行
     for i in range(m):
         if (i, i + 1) not in line_info:
             return None
@@ -551,10 +575,9 @@ def _break_penalty(
         and prev_ch.isalnum()
         and next_ch.isalnum()
     ):
-        # 尽量避免拆开英文单词/数字，只有实在排不下才允许
         penalty += unit * 1.5
     if prev_ch in CLAUSE_BREAKS or prev_ch in CLOSING_PUNCT:
-        pass  # 标点后断行最自然
+        pass
     elif prev_ch.isspace():
         penalty += unit * 0.02
     else:
@@ -562,7 +585,7 @@ def _break_penalty(
     if pos in protected:
         penalty += unit * 0.8
     if prev_ch == next_ch:
-        penalty += unit * 0.45  # 不拆「好好」这类叠词
+        penalty += unit * 0.45
     if next_ch in AVOID_LINE_START:
         penalty += unit * 0.18
     return penalty
@@ -581,7 +604,6 @@ def _char_options(
     total_width = sum(char_widths)
     if total_width <= 0:
         return None
-    # 快速剪枝：即使没有断行损失也放不下这么多行
     if math.ceil((total_width - 1e-6) / max_width) > max_lines:
         return None
 
@@ -662,7 +684,6 @@ def _plan_body(text: str) -> BodyLayout:
         paragraphs = [cleaned.strip()]
     max_width_scaled = BODY_MAX_WIDTH * SUPERSAMPLE
     total_chars = sum(len(p) for p in paragraphs)
-    # 按约 10 字/行设定行数上限（最多 6 行），避免短句被拆得太碎
     fallback_lines = min(
         BODY_MAX_LINES, max(len(paragraphs), 2, math.ceil(total_chars / 10))
     )
@@ -670,7 +691,6 @@ def _plan_body(text: str) -> BodyLayout:
         BODY_MAX_LINES, max(len(paragraphs), 3, math.ceil(total_chars / 10))
     )
 
-    # 第一优先：所有断行都落在标点处（或整段一行），短句均衡分组
     for size in range(BODY_MAX_SIZE, PUNCT_LAYOUT_MIN_SIZE - 1, -BODY_SIZE_STEP):
         font = get_font(size, "body")
         lines = _layout_clauses(paragraphs, font, max_width_scaled, clause_lines_cap)
@@ -680,7 +700,6 @@ def _plan_body(text: str) -> BodyLayout:
             if len(lines) <= clause_lines_cap and total_height <= BODY_MAX_HEIGHT:
                 return BodyLayout(font, lines, size, line_height, total_height)
 
-    # 第二优先：长句超出单行，按行宽均衡拆分（不拆常用短语、不拆叠词）
     for size in range(BODY_MAX_SIZE, BODY_MIN_SIZE - 1, -BODY_SIZE_STEP):
         font = get_font(size, "body")
         lines = _layout_chars(paragraphs, font, max_width_scaled, fallback_lines)
@@ -705,80 +724,194 @@ def layout_body(text: object) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 绘制（2× 超采样画布）
+# 水墨装饰：密度场（预览平滑灰阶 + 点阵有序疏密共用）
 # ---------------------------------------------------------------------------
-def _draw_heart(
+def _far_ridge(x: float) -> float:
+    return (
+        604
+        - 22 * math.exp(-(((x - 105) / 55) ** 2))
+        - 15 * math.exp(-(((x - 355) / 65) ** 2))
+        - 6 * math.exp(-(((x - 465) / 42) ** 2))
+        + 2 * math.sin(x / 24)
+    )
+
+
+def _mid_ridge(x: float) -> float:
+    return (
+        622
+        - 14 * math.exp(-(((x - 45) / 50) ** 2))
+        - 13 * math.exp(-(((x - 235) / 60) ** 2))
+        - 10 * math.exp(-(((x - 420) / 55) ** 2))
+        + 2.5 * math.sin(x / 31 + 1)
+    )
+
+
+def _near_ridge(x: float) -> float:
+    return (
+        637
+        - 8 * math.exp(-(((x - 18) / 45) ** 2))
+        - 6 * math.exp(-(((x - 470) / 40) ** 2))
+        - 3 * math.sin(x / 28)
+    )
+
+
+def _mountain_density(x: float, y: float) -> float:
+    density = 0.0
+    for ridge_fn, base, depth in (
+        (_far_ridge, 0.32, 28.0),
+        (_mid_ridge, 0.44, 30.0),
+        (_near_ridge, 0.52, 22.0),
+    ):
+        ridge = ridge_fn(x)
+        if y >= ridge:
+            fade = max(0.0, 1.0 - (y - ridge) / depth)
+            if fade > 0:
+                value = base * (0.58 + 0.42 * fade) * fade
+                if value > density:
+                    density = value
+    if density <= 0:
+        return 0.0
+    # 轻微皴擦纹理，让淡墨有笔触而不是纯渐变
+    texture = 0.86 + 0.14 * math.sin(x * 0.17 + y * 0.23) * math.sin(y * 0.11 + 0.7)
+    density *= texture
+    # 两带云气/水雾留白
+    mist = 1.0
+    band1 = 611 + 3 * math.sin(x / 40)
+    band2 = 632 + 2 * math.sin(x / 36 + 1.5)
+    mist -= 0.82 * math.exp(-(((y - band1) / 4.2) ** 2))
+    mist -= 0.78 * math.exp(-(((y - band2) / 3.4) ** 2))
+    density *= max(0.0, mist)
+    return density
+
+
+def _enso_density(x: float, y: float) -> float:
+    cx, cy = ENSO_CENTER
+    dx, dy = x - cx, y - cy
+    dist = math.hypot(dx, dy)
+    if dist < ENSO_RADIUS - 8 or dist > ENSO_RADIUS + 8:
+        return 0.0
+    angle = math.atan2(dy, dx)
+    # 留一个缺口，像一笔未合拢的水墨圆相
+    gap_center = 2.45
+    d_ang = abs((angle - gap_center + math.pi) % (2 * math.pi) - math.pi)
+    gap = min(1.0, max(0.0, (d_ang - 0.22) / 0.42))
+    if gap <= 0:
+        return 0.0
+    thickness = 2.7 + 0.8 * math.sin(angle * 1.4 + 0.4)
+    ring = math.exp(-(((dist - ENSO_RADIUS) / thickness) ** 2)) * gap
+    return 0.30 * ring
+
+
+def _wash_density(x: float, y: float) -> float:
+    density = 0.0
+    if MOUNTAIN_TOP <= y <= MOUNTAIN_BOTTOM:
+        density = _mountain_density(x, y)
+    if 110 <= y <= 210 and 350 <= x <= 455:
+        enso = _enso_density(x, y)
+        if enso > density:
+            density = enso
+    return density
+
+
+def _get_wash_layers() -> tuple[Image.Image, Image.Image]:
+    """构建并缓存（2× 平滑水墨预览底层, 480×720 点阵墨色底层）。"""
+    cached_preview = _wash_cache.get("preview2x")
+    cached_plate = _wash_cache.get("plate")
+    if isinstance(cached_preview, Image.Image) and isinstance(cached_plate, Image.Image):
+        return cached_preview, cached_plate
+
+    width, height = DESIGN_WIDTH, DESIGN_HEIGHT
+    paper = PAPER_RGB
+    ink = INK_RGB
+    preview_bytes = bytearray(width * height * 3)
+    plate_bytes = bytearray([WHITE_INDEX]) * (width * height)
+
+    for y in range(height):
+        row_offset = y * width
+        for x in range(width):
+            density = _wash_density(x, y)
+            p = row_offset + x
+            if density <= 0.001:
+                o = p * 3
+                preview_bytes[o] = paper[0]
+                preview_bytes[o + 1] = paper[1]
+                preview_bytes[o + 2] = paper[2]
+                continue
+            # 平滑预览：按密度做淡墨渲染（灰阶/暖灰过渡）
+            alpha = min(0.62, density * 0.72)
+            o = p * 3
+            preview_bytes[o] = round(paper[0] * (1 - alpha) + ink[0] * alpha)
+            preview_bytes[o + 1] = round(paper[1] * (1 - alpha) + ink[1] * alpha)
+            preview_bytes[o + 2] = round(paper[2] * (1 - alpha) + ink[2] * alpha)
+            # 点阵：8×8 有序点阵，疏密表现浓淡（不做随机噪点）
+            threshold = (_BAYER8[y & 7][x & 7] + 0.5) / 64.0
+            if density > threshold:
+                plate_bytes[p] = INK_INDEX
+
+    preview_small = Image.frombytes("RGB", (width, height), bytes(preview_bytes))
+    preview_2x = preview_small.resize(
+        (CANVAS_WIDTH, CANVAS_HEIGHT), Image.Resampling.BICUBIC
+    )
+    plate = Image.frombytes("P", (width, height), bytes(plate_bytes))
+    plate.putpalette(_palette_bytes())
+    _wash_cache["preview2x"] = preview_2x
+    _wash_cache["plate"] = plate
+    return preview_2x, plate
+
+
+# ---------------------------------------------------------------------------
+# 清晰元素（文字、印章、竹叶、水纹）：2× 绘制后缩放
+# ---------------------------------------------------------------------------
+def _draw_seal(
     draw: ImageDraw.ImageDraw,
     cx: float,
     cy: float,
-    width: float,
-    height: float,
-    fill: tuple[int, int, int] = PALETTE_RGB[COLOR_INDEX["red"]],
+    size: float,
+    char: str,
 ) -> None:
-    """用参数方程画平滑心形；坐标均为超采样后的像素。"""
-    points: list[tuple[float, float]] = []
-    steps = 128
-    for i in range(steps):
-        t = 2 * math.pi * i / steps
-        x = 16 * math.sin(t) ** 3
-        y = -(13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t))
-        points.append((x, y))
-    xs = [p[0] for p in points]
-    ys = [p[1] for p in points]
-    min_x, max_x = min(xs), max(xs)
-    min_y, max_y = min(ys), max(ys)
-    scale_x = width / (max_x - min_x)
-    scale_y = height / (max_y - min_y)
-    center_x = (min_x + max_x) / 2
-    center_y = (min_y + max_y) / 2
-    scaled = [
-        (cx + (x - center_x) * scale_x, cy + (y - center_y) * scale_y)
-        for x, y in points
-    ]
-    draw.polygon(scaled, fill=fill)
+    """在超采样坐标上画一枚朱红小印（白文：红底白字）。"""
+    half = size / 2
+    radius = max(1.5, size * 0.08)
+    draw.rounded_rectangle(
+        [cx - half, cy - half, cx + half, cy + half],
+        radius=radius,
+        fill=RED_RGB,
+    )
+    char_size = max(8, int(round(size * 0.64 / SUPERSAMPLE)))
+    font = get_font(char_size, "seal")
+    draw.text((cx, cy + size * 0.01), char, font=font, fill=PAPER_RGB, anchor="mm")
 
 
 def _draw_header(draw: ImageDraw.ImageDraw, label: str) -> None:
     label_text = f"来自 · {label}"
-    max_width = (DESIGN_WIDTH - 72) * SUPERSAMPLE
-    heart_w = 19 * SUPERSAMPLE
-    heart_h = 17 * SUPERSAMPLE
+    seal_size = HEADER_SEAL_SIZE * SUPERSAMPLE
     gap = 9 * SUPERSAMPLE
+    max_width = (DESIGN_WIDTH - 72) * SUPERSAMPLE
     chosen_font = get_font(HEADER_FONT_SIZES[-1], "header")
     text_width = 0.0
     for size in HEADER_FONT_SIZES:
         font = get_font(size, "header")
         text_width = font.getlength(label_text)
         chosen_font = font
-        if heart_w + gap + text_width <= max_width:
+        if seal_size + gap + text_width <= max_width:
             break
 
-    total = heart_w + gap + text_width
+    total = seal_size + gap + text_width
     start_x = (DESIGN_WIDTH * SUPERSAMPLE - total) / 2
     center_y = HEADER_CENTER_Y * SUPERSAMPLE
-    _draw_heart(
+    _draw_seal(
         draw,
-        start_x + heart_w / 2,
+        start_x + seal_size / 2,
         center_y,
-        heart_w,
-        heart_h,
+        seal_size,
+        HEADER_SEAL_CHAR,
     )
     draw.text(
-        (start_x + heart_w + gap, center_y),
+        (start_x + seal_size + gap, center_y),
         label_text,
         font=chosen_font,
-        fill=PALETTE_RGB[COLOR_INDEX["black"]],
+        fill=INK_RGB,
         anchor="lm",
-    )
-    # 克制的黄色小短线
-    cx = DESIGN_WIDTH * SUPERSAMPLE / 2
-    y = ACCENT_CENTER_Y * SUPERSAMPLE
-    half_w = ACCENT_WIDTH * SUPERSAMPLE / 2
-    half_h = ACCENT_HEIGHT * SUPERSAMPLE / 2
-    draw.rounded_rectangle(
-        [cx - half_w, y - half_h, cx + half_w, y + half_h],
-        radius=half_h,
-        fill=PALETTE_RGB[COLOR_INDEX["yellow"]],
     )
 
 
@@ -795,46 +928,171 @@ def _draw_body(draw: ImageDraw.ImageDraw, layout: BodyLayout) -> None:
             (center_x, y),
             line.rstrip(),
             font=layout.font,
-            fill=PALETTE_RGB[COLOR_INDEX["black"]],
+            fill=INK_RGB,
             anchor="mm",
         )
 
 
-def _draw_footer(draw: ImageDraw.ImageDraw) -> None:
+def _draw_footer(draw: ImageDraw.ImageDraw, char: str = FOOTER_SEAL_CHAR, size: float = FOOTER_SEAL_SIZE) -> None:
     font = get_font(FOOTER_FONT_SIZE, "footer")
+    footer_text = "来自爱的信 · letters-from-love"
+    text_width = font.getlength(footer_text)
+    gap = 7 * SUPERSAMPLE
+    seal_size = size * SUPERSAMPLE
+    total = text_width + gap + seal_size
+    start_x = (DESIGN_WIDTH * SUPERSAMPLE - total) / 2
+    center_y = FOOTER_CENTER_Y * SUPERSAMPLE
     draw.text(
-        (DESIGN_WIDTH * SUPERSAMPLE / 2, FOOTER_CENTER_Y * SUPERSAMPLE),
-        "来自爱的信 · letters-from-love",
+        (start_x, center_y),
+        footer_text,
         font=font,
-        fill=PALETTE_RGB[COLOR_INDEX["black"]],
-        anchor="mm",
+        fill=INK_RGB,
+        anchor="lm",
+    )
+    _draw_seal(
+        draw,
+        start_x + text_width + gap + seal_size / 2,
+        center_y,
+        seal_size,
+        char,
     )
 
 
-def render_image(text: object, from_label: object = "宝贝") -> Image.Image:
-    """渲染 480×720 的平滑 RGB 预览图（由 2× 超采样 LANCZOS 缩放而来）。"""
-    cleaned = validate_text(text)
-    label = normalize_label(from_label)
-    layout = _plan_body(cleaned)
-    canvas = _new_canvas()
-    draw = ImageDraw.Draw(canvas)
+def _quadratic_points(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    steps: int = 24,
+) -> list[tuple[float, float]]:
+    points = []
+    for i in range(steps + 1):
+        t = i / steps
+        mt = 1 - t
+        x = mt * mt * p0[0] + 2 * mt * t * p1[0] + t * t * p2[0]
+        y = mt * mt * p0[1] + 2 * mt * t * p1[1] + t * t * p2[1]
+        points.append((x, y))
+    return points
+
+
+def _draw_curve(
+    draw: ImageDraw.ImageDraw,
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    width: float,
+    color: tuple[int, int, int],
+) -> None:
+    pts = [(x * SUPERSAMPLE, y * SUPERSAMPLE) for x, y in _quadratic_points(p0, p1, p2)]
+    w = max(1, round(width * SUPERSAMPLE))
+    draw.line(pts, fill=color, width=w, joint="curve")
+    r = w / 2
+    for px, py in (pts[0], pts[-1]):
+        draw.ellipse([px - r, py - r, px + r, py + r], fill=color)
+
+
+def _leaf_polygon(
+    base: tuple[float, float], length: float, width: float, angle_deg: float
+) -> list[tuple[float, float]]:
+    """生成一片竹叶的柳叶形多边形（设计坐标）。"""
+    angle = math.radians(angle_deg)
+    ca, sa = math.cos(angle), math.sin(angle)
+    points: list[tuple[float, float]] = []
+    steps = 12
+    for i in range(steps + 1):
+        t = i / steps
+        xx = t * length
+        yy = -width * math.sin(math.pi * t)
+        points.append((base[0] + xx * ca - yy * sa, base[1] + xx * sa + yy * ca))
+    for i in range(steps - 1, 0, -1):
+        t = i / steps
+        xx = t * length
+        yy = width * 0.72 * math.sin(math.pi * t)
+        points.append((base[0] + xx * ca - yy * sa, base[1] + xx * sa + yy * ca))
+    return points
+
+
+def _draw_bamboo(draw: ImageDraw.ImageDraw) -> None:
+    """左下角几笔水墨竹叶：墨黑枝干 + 少量墨绿叶片。"""
+    # 枝干
+    _draw_curve(draw, (30, 650), (48, 616), (74, 592), 2.2, INK_RGB)
+    _draw_curve(draw, (58, 616), (80, 610), (100, 594), 1.5, INK_RGB)
+    _draw_curve(draw, (40, 634), (54, 630), (66, 622), 1.2, INK_RGB)
+
+    leaves = (
+        # (base, length, width, angle, color)
+        ((72, 594), 28, 5.2, -42, INK_RGB),
+        ((76, 594), 26, 4.8, -4, GREEN_RGB),
+        ((98, 595), 23, 4.4, -18, GREEN_RGB),
+        ((58, 616), 30, 5.2, -72, INK_RGB),
+        ((64, 618), 25, 4.6, 24, GREEN_RGB),
+        ((40, 636), 23, 4.2, -128, INK_RGB),
+        ((50, 628), 20, 3.8, 162, GREEN_RGB),
+        ((34, 646), 19, 3.6, 38, GREEN_RGB),
+    )
+    for base, length, width, angle, color in leaves:
+        poly = [
+            (x * SUPERSAMPLE, y * SUPERSAMPLE)
+            for x, y in _leaf_polygon(base, length, width, angle)
+        ]
+        draw.polygon(poly, fill=color)
+        # 叶脉一笔（略深/略同色的细线）
+        rad = math.radians(angle)
+        tip = (
+            (base[0] + length * 0.86 * math.cos(rad)) * SUPERSAMPLE,
+            (base[1] + length * 0.86 * math.sin(rad)) * SUPERSAMPLE,
+        )
+        base_s = (base[0] * SUPERSAMPLE, base[1] * SUPERSAMPLE)
+        draw.line([base_s, tip], fill=color, width=max(1, round(0.7 * SUPERSAMPLE)))
+
+
+def _draw_water_ripples(draw: ImageDraw.ImageDraw) -> None:
+    """底部几笔淡青/墨色水纹（虚线笔触，克制）。"""
+    ripples = (
+        # (y, x_start, x_end, amplitude, period, dash, gap, color, width)
+        (643, 128, 312, 1.6, 26, 13, 6, BLUE_RGB, 1.4),
+        (649, 76, 232, 1.3, 22, 11, 6, INK_RGB, 1.2),
+        (651, 252, 404, 1.4, 24, 12, 6, BLUE_RGB, 1.4),
+        (655, 168, 290, 1.0, 20, 9, 7, INK_RGB, 1.1),
+    )
+    for y0, xs, xe, amp, period, dash, gap, color, width in ripples:
+        x = float(xs)
+        while x < xe:
+            seg_end = min(x + dash, float(xe))
+            pts = []
+            sample = x
+            while sample <= seg_end:
+                yy = y0 + amp * math.sin((sample - xs) / period * 2 * math.pi)
+                pts.append((sample * SUPERSAMPLE, yy * SUPERSAMPLE))
+                sample += 1.5
+            if len(pts) >= 2:
+                draw.line(
+                    pts,
+                    fill=color,
+                    width=max(1, round(width * SUPERSAMPLE)),
+                    joint="curve",
+                )
+            x += dash + gap
+
+
+def _draw_crisp(draw: ImageDraw.ImageDraw, label: str, layout: BodyLayout) -> None:
     _draw_header(draw, label)
     _draw_body(draw, layout)
     _draw_footer(draw)
-    return canvas.resize((DESIGN_WIDTH, DESIGN_HEIGHT), Image.Resampling.LANCZOS)
+    _draw_bamboo(draw)
+    _draw_water_ripples(draw)
 
 
 # ---------------------------------------------------------------------------
-# 平滑图 → 6 色索引 → 旋转/打包/校验
+# 平滑图 → 6 色索引
 # ---------------------------------------------------------------------------
 def _map_rgb_to_index(r: int, g: int, b: int) -> int:
-    """把平滑 RGB 映射到合法 6 色索引：按白底到各墨色的混合线段找最近色。"""
+    """把平滑 RGB 映射到合法 6 色索引：按纸白到各墨色的混合线段找最近色。"""
     key = (r << 16) | (g << 8) | b
     cached = _rgb_index_cache.get(key)
     if cached is not None:
         return cached
 
-    wr, wg, wb = PALETTE_RGB[WHITE_INDEX]
+    wr, wg, wb = PAPER_RGB
     if r == wr and g == wg and b == wb:
         _rgb_index_cache[key] = WHITE_INDEX
         return WHITE_INDEX
@@ -866,7 +1124,7 @@ def _map_rgb_to_index(r: int, g: int, b: int) -> int:
 
 
 def quantize_image(image: Image.Image) -> Image.Image:
-    """把 480×720 平滑 RGB 图映射成 P 模式 6 色索引图（索引均在合法集合内）。"""
+    """把 480×720 图像映射成 P 模式 6 色索引图（索引均在合法集合内）。"""
     if image.size != (DESIGN_WIDTH, DESIGN_HEIGHT):
         raise RenderError(
             f"设计画布应为 {DESIGN_WIDTH}×{DESIGN_HEIGHT}，实际为 {image.size[0]}×{image.size[1]}。"
@@ -893,12 +1151,69 @@ def quantize_image(image: Image.Image) -> Image.Image:
     return indexed
 
 
+# ---------------------------------------------------------------------------
+# 版式渲染：预览（平滑灰阶水墨）与点阵（6 色索引）
+# ---------------------------------------------------------------------------
+def _render_layers(
+    text: object, from_label: object = "宝贝"
+) -> tuple[Image.Image, Image.Image]:
+    """返回 (480×720 设计方向 P 模式点阵图, 480×720 平滑 RGB 预览图)。"""
+    cleaned = validate_text(text)
+    label = normalize_label(from_label)
+    layout = _plan_body(cleaned)
+    wash_preview_2x, wash_plate = _get_wash_layers()
+
+    # 平滑预览：以 2× 淡墨底层为底，叠加清晰文字/印章/竹叶/水纹，再 LANCZOS 缩小
+    preview_canvas = wash_preview_2x.copy()
+    _draw_crisp(ImageDraw.Draw(preview_canvas), label, layout)
+    preview = preview_canvas.resize(
+        (DESIGN_WIDTH, DESIGN_HEIGHT), Image.Resampling.LANCZOS
+    )
+
+    # 点阵：远山/云气/圆相用有序点阵底层，清晰元素按最近色阈值叠上去
+    crisp_canvas = Image.new("RGB", (CANVAS_WIDTH, CANVAS_HEIGHT), PAPER_RGB)
+    _draw_crisp(ImageDraw.Draw(crisp_canvas), label, layout)
+    crisp_small = crisp_canvas.resize(
+        (DESIGN_WIDTH, DESIGN_HEIGHT), Image.Resampling.LANCZOS
+    )
+    crisp_indexed = quantize_image(crisp_small)
+
+    plate_bytes = bytearray(wash_plate.tobytes())
+    crisp_bytes = crisp_indexed.tobytes()
+    for i, value in enumerate(crisp_bytes):
+        if value != WHITE_INDEX:
+            plate_bytes[i] = value
+    plate = Image.frombytes("P", (DESIGN_WIDTH, DESIGN_HEIGHT), bytes(plate_bytes))
+    plate.putpalette(_palette_bytes())
+    return plate, preview
+
+
+def render_plate(text: object, from_label: object = "宝贝") -> Image.Image:
+    """渲染 480×720 设计方向的 6 色索引图（供检查配色/点阵用）。"""
+    plate, _preview = _render_layers(text, from_label)
+    return plate
+
+
+def _render_art(text: object, from_label: object = "宝贝") -> tuple[bytes, Image.Image]:
+    plate, preview = _render_layers(text, from_label)
+    frame = image_to_frame(plate)
+    return frame, preview
+
+
+def render_image(text: object, from_label: object = "宝贝") -> Image.Image:
+    """渲染 480×720 的平滑 RGB 预览图（水墨灰阶 + 2× 超采样 LANCZOS）。"""
+    _frame, preview = _render_art(text, from_label)
+    return preview
+
+
+# ---------------------------------------------------------------------------
+# 旋转 / 打包 / 校验
+# ---------------------------------------------------------------------------
 def _parse_bool(value: object) -> bool:
     return str(value).strip().lower() in ("1", "true", "yes", "on", "y")
 
 
 def output_settings() -> dict:
-    """读取当前生效的旋转/翻转/半字节顺序设置。"""
     rotation = int(os.environ.get("LOVE_ROTATION", ROTATION))
     flip_x = _parse_bool(os.environ.get("LOVE_FLIP_X", FLIP_X))
     flip_y = _parse_bool(os.environ.get("LOVE_FLIP_Y", FLIP_Y))
@@ -916,16 +1231,13 @@ def output_settings() -> dict:
 
 
 def rotate_for_buffer(image: Image.Image, rotation: int) -> Image.Image:
-    """按顺时针角度把竖屏设计图转成 720×480 逻辑缓冲区。"""
     if image.size != (DESIGN_WIDTH, DESIGN_HEIGHT):
         raise RenderError(
             f"设计画布应为 {DESIGN_WIDTH}×{DESIGN_HEIGHT}，实际为 {image.size[0]}×{image.size[1]}。"
         )
     if rotation == 90:
-        # PIL 的 ROTATE_270 是逆时针 270° = 顺时针 90°
         buffer = image.transpose(Image.Transpose.ROTATE_270)
     elif rotation == 270:
-        # 逆时针 90° = 顺时针 270°
         buffer = image.transpose(Image.Transpose.ROTATE_90)
     else:
         raise RenderError("ROTATION 只支持 90 或 270。")
@@ -944,7 +1256,7 @@ def image_to_frame(
     flip_y: bool | None = None,
     nibble_order: str | None = None,
 ) -> bytes:
-    """把平滑设计图（或 P 模式索引图）转成 172800 字节的 4-bit 六色索引帧。"""
+    """把设计图（P 模式索引图或平滑 RGB 图）转成 172800 字节的 4-bit 六色帧。"""
     settings = output_settings()
     rotation = settings["rotation"] if rotation is None else rotation
     flip_x = settings["flip_x"] if flip_x is None else flip_x
@@ -979,7 +1291,6 @@ def image_to_frame(
 
 
 def frame_to_pixels(frame: bytes, nibble_order: str | None = None) -> bytes:
-    """把 172800 字节帧解回 720×480 的索引像素（供自检使用）。"""
     if len(frame) != FRAME_BYTES:
         raise RenderError(f"帧长度应为 {FRAME_BYTES}，实际为 {len(frame)}。")
     order = output_settings()["nibble_order"] if nibble_order is None else nibble_order
@@ -997,7 +1308,6 @@ def frame_to_pixels(frame: bytes, nibble_order: str | None = None) -> bytes:
 
 
 def validate_frame(frame: bytes) -> dict:
-    """校验长度与像素索引合法性，返回统计信息；不合法时抛 RenderError。"""
     pixels = frame_to_pixels(frame)
     if len(pixels) != BUFFER_WIDTH * BUFFER_HEIGHT:
         raise RenderError(f"像素数量应为 {BUFFER_WIDTH * BUFFER_HEIGHT}，实际为 {len(pixels)}。")
@@ -1018,9 +1328,7 @@ def validate_frame(frame: bytes) -> dict:
 
 def render_message(text: object, from_label: object = "宝贝") -> tuple[bytes, Image.Image]:
     """渲染一条来信，返回 (172800 字节帧, 480×720 平滑 RGB 预览图)。"""
-    image = render_image(text, from_label)
-    frame = image_to_frame(image)
-    return frame, image
+    return _render_art(text, from_label)
 
 
 def save_preview(image: Image.Image, path: Path) -> None:
@@ -1029,7 +1337,6 @@ def save_preview(image: Image.Image, path: Path) -> None:
 
 
 def save_buffer_preview(image: Image.Image, path: Path) -> None:
-    """保存旋转后的 720×480 逻辑缓冲区预览（方便核对方向）。"""
     settings = output_settings()
     buffer = rotate_for_buffer(image.convert("RGB"), settings["rotation"])
     if settings["flip_x"]:
@@ -1056,18 +1363,20 @@ def _run_selftest() -> int:
         for text, label, expected_lines in samples:
             layout = layout_body(text)
             if len(layout["lines"]) != expected_lines:
-                raise RenderError(
-                    f"排版行数不符合预期：{text!r} -> {layout['lines']}"
-                )
+                raise RenderError(f"排版行数不符合预期：{text!r} -> {layout['lines']}")
             frame, image = render_message(text, label)
             stats = validate_frame(frame)
             assert image.size == (DESIGN_WIDTH, DESIGN_HEIGHT)
-            if stats["index_counts"][0] == 0:
-                raise RenderError(f"样例「{text}」没有渲染出黑色文字。")
-            if stats["index_counts"][COLOR_INDEX["red"]] == 0:
-                raise RenderError(f"样例「{text}」没有画出来源小爱心。")
+            counts = stats["index_counts"]
+            if counts[0] == 0:
+                raise RenderError(f"样例「{text}」没有渲染出墨字。")
+            if counts[3] == 0:
+                raise RenderError(f"样例「{text}」没有朱红印章。")
+            if counts[6] == 0 or counts[5] == 0:
+                raise RenderError(f"样例「{text}」缺少竹叶墨绿或水纹淡青。")
+            if counts[2] != 0:
+                raise RenderError(f"样例「{text}」出现了未预期的黄色。")
 
-        # 关键断行：标点处断行、不硬拆「好好吃饭」「不要太努力」等
         checks = {
             "记得喝水，今天也要好好吃饭。": ["记得喝水，", "今天也要好好吃饭。"],
             "不要太努力了，工资都还没有发呢": ["不要太努力了，", "工资都还没有发呢"],
@@ -1079,13 +1388,11 @@ def _run_selftest() -> int:
             if got != expected:
                 raise RenderError(f"断行不符合预期：{text!r} -> {got}，期望 {expected}")
 
-        # 无标点长句：均衡、不出现行首标点和孤字行
         long_text = "今天天气真好呀我们一起去公园好好吃饭散步聊天晒太阳看云朵"
         long_layout = layout_body(long_text)
         if len(long_layout["lines"]) > 4:
             raise RenderError(f"长句行数过多：{long_layout['lines']}")
-        joined = "".join(long_layout["lines"])
-        if joined != long_text:
+        if "".join(long_layout["lines"]) != long_text:
             raise RenderError("长句排版后文字丢失或被改写")
         for line in long_layout["lines"]:
             if len(line) <= 1:
@@ -1095,21 +1402,19 @@ def _run_selftest() -> int:
         if not any("好好吃饭" in line for line in long_layout["lines"]):
             raise RenderError(f"常用短语被拆开了：{long_layout['lines']}")
 
-        # 边界：1 字、60 字、换行
         for text in ("好", "爱" * MAX_TEXT_CHARS, "第一行\n第二行", "  前后空格  "):
             frame, image = render_message(text, "宝贝")
             validate_frame(frame)
             if image.mode != "RGB":
                 raise RenderError("预览图应为平滑 RGB 图")
-            long_layout = layout_body(text)
-            if len(long_layout["lines"]) > BODY_MAX_LINES:
+            if len(layout_body(text)["lines"]) > BODY_MAX_LINES:
                 raise RenderError(f"排版行数超过上限：{text!r}")
         sixty = layout_body("爱" * MAX_TEXT_CHARS)
         line_lengths = [len(line) for line in sixty["lines"]]
         if max(line_lengths) - min(line_lengths) > 1:
             raise RenderError(f"60 字排版不够均衡：{line_lengths}")
 
-        for bad in ("", "   \n ", "爱" * (MAX_TEXT_CHARS + 1)):
+        for bad in ("", "   \n\t ", "爱" * (MAX_TEXT_CHARS + 1)):
             try:
                 render_message(bad, "宝贝")
             except RenderError:
@@ -1117,7 +1422,6 @@ def _run_selftest() -> int:
             else:
                 raise RenderError(f"非法正文未被拦截：{bad!r}")
 
-        # 旋转 270 与低半字节优先也能生成合法帧
         _frame, image = render_message("方向测试", "宝贝")
         frame_90 = image_to_frame(image, rotation=90, nibble_order="high_first")
         frame_270 = image_to_frame(image, rotation=270, nibble_order="high_first")
@@ -1145,7 +1449,7 @@ def _run_selftest() -> int:
         print(
             "render.py 自检通过："
             f"{stats['bytes']} 字节，{stats['pixels']} 像素，"
-            f"颜色计数 {stats['index_counts']}；字体 {fonts['body']}"
+            f"颜色计数 {stats['index_counts']}；正文字体 {fonts['body']}"
         )
         return 0
     except (RenderError, FontError) as exc:
