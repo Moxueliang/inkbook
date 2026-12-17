@@ -108,7 +108,17 @@ letters-from-love/
 
 ## K8902 电子工牌适配（M2 硬件接入 v0.1）
 
-合宙 K8902 电子工牌（Air8902 V0 / Air780EHM，JD7601 3.7 英寸六色墨水屏）已有第一版可烧录 MVP，详见 [`k8902/README.md`](k8902/README.md)：
+合宙 K8902 电子工牌（Air8902 V0 / Air780EHM，JD7601 3.7 英寸六色墨水屏）已有第一版可烧录 MVP。水墨国风版式效果如下图（外壳底图来自合宙 K8902 使用手册，仅作效果示意；更多见 [`k8902/preview/`](k8902/preview/)）：
+
+![K8902 电子工牌 · 来自爱的信（正面 + 背面）](k8902/preview/hero_shell.png)
+
+| 来自 · 宝贝 | 来自 · 自己 | 来自 · 女儿 |
+| :---: | :---: | :---: |
+| ![宝贝：记得喝水，今天也要好好吃饭。](k8902/preview/with-shell/sample_baobei_shell.png) | ![自己：改变永远都不晚](k8902/preview/with-shell/sample_self_shell.png) | ![女儿：今天也要开心，不用当最厉害的人。](k8902/preview/with-shell/sample_daughter_shell.png) |
+| **来自 · 漂流瓶** | **默认画面** | |
+| ![来自 · 漂流瓶](k8902/preview/with-shell/sample_drift_shell.png) | ![默认画面](k8902/preview/with-shell/sample_default_shell.png) | |
+
+详见 [`k8902/README.md`](k8902/README.md)：
 
 - **设备端** `k8902/firmware/`：LuatOS Lua 5.3；正常开机或侧键短按唤醒 → 4G → 拉取下一封 → 下载 172800 字节点阵 → 全刷 + 深睡 → ack；无新信/失败保持现有画面；沿用出厂侧键、PSM+ 与看门狗逻辑，不接 EBOOK 平台，只依赖固件内置 API。
 - **服务端** `k8902/server/`：Python 3 + Pillow + Flask + SQLite 本地 MVP；把 1–60 字来信渲染成 6 色 4-bit 点阵（172800 字节 `.bin` + PNG 预览），提供 `/send/<invite_token>` 投递页与设备 `next` / 下载 / `ack` 接口。
