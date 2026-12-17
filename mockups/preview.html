@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>来自爱的信 · 概念预览</title>
+<style>
+  :root { --ink:#111; --paper:#f4f2ec; --muted:#666; --line:#c9c6bd; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--paper); color:var(--ink); font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Noto Sans SC", monospace; }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 36px 20px 60px; }
+  h1 { font-size: 22px; letter-spacing: 1px; margin: 0 0 4px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 28px; }
+  .grid { display: grid; grid-template-columns: 380px 1fr; gap: 32px; align-items: start; }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+  .badge-shell { background:#e8e5dc; border:1px solid var(--line); border-radius: 18px; padding: 18px; }
+  .badge-head { display:flex; align-items:center; justify-content:space-between; font-size: 11px; color: var(--muted); margin-bottom: 10px; }
+  .badge { background:#fbfaf6; border: 2px solid #222; border-radius: 10px; min-height: 240px; padding: 20px 18px; display:flex; flex-direction:column; justify-content:center; text-align:center; box-shadow: inset 0 0 0 4px #fff; }
+  .badge .label { font-size: 11px; color: var(--muted); margin-bottom: 10px; letter-spacing: 1px; }
+  .badge .text { font-size: 24px; line-height: 1.5; font-weight: 600; word-break: break-word; }
+  .badge .meta { font-size: 11px; color: var(--muted); margin-top: 14px; }
+  .lanyard { width: 56px; height: 22px; margin: 0 auto 8px; border:1px solid var(--line); border-radius: 12px; background:#ddd9ce; }
+  .controls { display:flex; flex-wrap:wrap; gap:8px; margin-top: 14px; }
+  button.preset { border:1px solid var(--line); background:#fbfaf6; color:var(--ink); padding:6px 10px; border-radius: 6px; font: inherit; font-size: 12px; cursor:pointer; }
+  button.preset:hover { border-color:#222; }
+  .panel { border:1px solid var(--line); border-radius: 12px; background:#fbfaf6; padding: 18px; }
+  .panel h2 { font-size: 14px; margin: 0 0 10px; letter-spacing: 1px; }
+  .panel p { font-size: 12px; color: var(--muted); line-height: 1.7; margin: 0 0 10px; }
+  textarea { width:100%; min-height: 70px; border:1px solid var(--line); border-radius: 8px; background:#fff; padding: 10px; font: inherit; font-size: 14px; resize: vertical; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-top: 10px; align-items:center; }
+  select { font: inherit; font-size: 12px; padding: 6px; border:1px solid var(--line); border-radius: 6px; background:#fff; }
+  button.send { background:#111; color:#fbfaf6; border:0; padding: 8px 16px; border-radius: 6px; font: inherit; font-size: 13px; cursor:pointer; }
+  .foot { color: var(--muted); font-size: 11px; margin-top: 28px; line-height: 1.8; }
+  .foot a { color: var(--ink); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>来自爱的信 · Letters from Love</h1>
+  <div class="sub">概念预览：一块工牌墨水屏，不显示工号，只接收爱意。它不是「牛马牌」。</div>
+
+  <div class="grid">
+    <div>
+      <div class="badge-shell">
+        <div class="lanyard"></div>
+        <div class="badge-head"><span>来信 · 工牌墨水屏</span><span id="clock">--:--</span></div>
+        <div class="badge">
+          <div class="label" id="fromLabel">来自 · 宝贝</div>
+          <div class="text" id="screenText">记得喝水</div>
+          <div class="meta" id="screenMeta">墨水屏 · 低打扰 · 单向接收</div>
+        </div>
+      </div>
+      <div class="controls">
+        <button class="preset" onclick="show('来自 · 宝贝','记得喝水')">记得喝水</button>
+        <button class="preset" onclick="show('来自 · 宝贝','今晚早点回家')">今晚早点回家</button>
+        <button class="preset" onclick="show('来自 · 自己','改变永远都不晚')">改变永远都不晚</button>
+        <button class="preset" onclick="show('来自 · 自己','不要太努力了，工资都还没有发呢')">不要太努力了</button>
+        <button class="preset" onclick="show('来自 · 女儿','今天也要开心，不用当最厉害的人')">给女儿的信</button>
+        <button class="preset" onclick="show('来自 · 漂流瓶','陌生人：今天也要好好吃饭')">漂流瓶</button>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>投递一封「爱的信」</h2>
+      <p>伴侣/家人扫一个二维码或点开链接，就能给这块屏投一句话；不用装 App，不用注册。下面是交互示意（概念预览，未联网）：</p>
+      <textarea id="input" maxlength="60" placeholder="写一句话，比如：记得喝水">宝贝，记得喝水</textarea>
+      <div class="row">
+        <select id="from">
+          <option value="来自 · 宝贝">来自 · 宝贝</option>
+          <option value="来自 · 自己">来自 · 自己</option>
+          <option value="来自 · 女儿">来自 · 女儿</option>
+          <option value="来自 · 漂流瓶">来自 · 漂流瓶</option>
+        </select>
+        <button class="send" onclick="send()">投到屏幕上</button>
+      </div>
+      <p style="margin-top:14px">原则：不搞怪、不冒犯、不制造焦虑；一次只显示一句话；女儿设备单向接收，不需要手机、不需要回复。</p>
+      <p>隐私：不显示工号/考勤/定位；投信链接可随时作废；漂流瓶默认关闭，开启后先审后发。</p>
+    </div>
+  </div>
+
+  <div class="foot">
+    这是静态概念预览（<code>mockups/preview.html</code>）。项目文档见仓库 <code>docs/</code>；
+    系统协议草案见 <code>docs/03-系统架构与协议草案.md</code>。
+  </div>
+</div>
+
+<script>
+  const presets = [
+    ["来自 · 宝贝", "记得喝水"],
+    ["来自 · 宝贝", "今晚早点回家"],
+    ["来自 · 自己", "改变永远都不晚"],
+    ["来自 · 自己", "不要太努力了，工资都还没有发呢"],
+    ["来自 · 女儿", "今天也要开心，不用当最厉害的人"],
+  ];
+  let idx = 0;
+  function show(label, text) {
+    document.getElementById('fromLabel').textContent = label;
+    document.getElementById('screenText').textContent = text;
+  }
+  function send() {
+    const text = document.getElementById('input').value.trim();
+    if (!text) return;
+    show(document.getElementById('from').value, text);
+  }
+  function tick() {
+    const d = new Date();
+    document.getElementById('clock').textContent =
+      String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  }
+  tick(); setInterval(tick, 30000);
+  setInterval(() => { idx = (idx + 1) % presets.length; show(presets[idx][0], presets[idx][1]); }, 6000);
+</script>
+</body>
+</html>
