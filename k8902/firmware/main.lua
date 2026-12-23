@@ -5,8 +5,10 @@
 --          保留 Luatools/luatos-cli 编译为 .luac 时驱动加载（loadfile 优先 /luadb/libs/*.luac）。
 -- v0.2.3：OSS 直读模式插电/醒着时每 AUTO_POLL_SECONDS（默认 300 秒，0 关闭）自动查新信并快刷；
 --          无新信只取 manifest，拔 USB 后仍进入 PSM+，自动轮询超时不误触发重启。
+-- v0.2.4：最近 10 封新信环形队列；手动短按侧键总能切到下一封（新信优先，队尾回到第一页），
+--          自动轮询/开机仍只推真正未读的新信。
 PROJECT = "LettersFromLove"
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 
 sys = require("sys")
 

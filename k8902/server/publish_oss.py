@@ -16,7 +16,8 @@ manifest.json：
 
 - loop：kind=daughter / loop=1 的循环队列（按入队顺序一页接一页循环）；
 - inbox：普通/OSS 来信 loop=0，seq 是持久化在 DB outbox_seq 表的单调递增序号，
-  设备只需记住 last_inbox_seq 即可判断哪些页尚未显示；常用历史保留最近 30 条/60 页；
+  默认只保留最近 MAX_QUEUE_LETTERS（10）封新信组成的环形队列（整封保留全部分页，
+  不会把多页长信截断），更旧的信从 manifest.inbox 剔除但 DB/outbox 历史对象保留；
 - url 均为长期 HTTPS 预签名 URL（默认 10 年，可用 --expires-days 调整）。
 """
 from __future__ import annotations
@@ -48,8 +49,7 @@ from oss_inbox import (  # noqa: E402
 LOGGER = logging.getLogger("love.publish")
 
 DEFAULT_EXPIRES_DAYS = 3650
-INBOX_HISTORY_MAX_NOTES = 30
-INBOX_HISTORY_MAX_PAGES = 60
+MAX_QUEUE_LETTERS = 10
 
 
 def _render_page_bytes(conn: sqlite3.Connection, row: sqlite3.Row) -> bytes:
@@ -166,6 +166,7 @@ def publish_device(
     *,
     config: dict | None = None,
     expires_days: int = DEFAULT_EXPIRES_DAYS,
+    max_letters: int = MAX_QUEUE_LETTERS,
     include_loop: bool = False,
     prefix: str | None = None,
     env_file: str | None = None,
@@ -175,6 +176,8 @@ def publish_device(
 
     默认只发布 loop=0 的新信（Flash inbox/新投递），manifest.loop 默认为空；
     如显式传 include_loop=True 才把 DB 中 loop=1 的循环队列也发布进去。
+    manifest.inbox 只保留最近 max_letters 封新信（默认 10），按“信”为单位整封保留
+    全部分页，更旧的信不再出现在 manifest.inbox（不删除 DB/outbox 历史对象）。
     """
     log = logger or LOGGER
     from app import _connect, init_db, utc_now
@@ -186,6 +189,12 @@ def publish_device(
     if isinstance(expires_days, bool) or days <= 0:
         raise ValueError("expires_days 必须是正整数。")
     expires_seconds = days * 24 * 60 * 60
+    try:
+        queue_letters = int(max_letters)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_letters 必须是正整数。") from exc
+    if isinstance(max_letters, bool) or queue_letters <= 0:
+        raise ValueError("max_letters 必须是正整数。")
 
     if config is None:
         overrides = {"prefix": prefix} if prefix is not None else None
@@ -272,19 +281,12 @@ def publish_device(
             batch["pages"].sort(key=lambda rec: rec["seq"])
         batches.sort(key=lambda b: max(rec["seq"] for rec in b["pages"]))
 
-        selected_batches: list[dict] = []
-        selected_pages = 0
-        for batch in reversed(batches):
-            if len(selected_batches) >= INBOX_HISTORY_MAX_NOTES:
-                break
-            if (
-                selected_batches
-                and selected_pages + len(batch["pages"]) > INBOX_HISTORY_MAX_PAGES
-            ):
-                break
-            selected_batches.append(batch)
-            selected_pages += len(batch["pages"])
-        selected_batches.reverse()
+        # 环形队列只保留最近 max_letters 封“新信”：按入队顺序取最后几封，
+        # 整封保留全部分页（不按页数截断多页长信），剔除更旧的信。
+        if len(batches) > queue_letters:
+            selected_batches = batches[-queue_letters:]
+        else:
+            selected_batches = list(batches)
         selected_records = [
             record for batch in selected_batches for record in batch["pages"]
         ]
@@ -337,6 +339,7 @@ def publish_device(
             "inbox_total_pages": len(inbox_records),
             "inbox_kept_notes": len(selected_batches),
             "inbox_trimmed_pages": len(inbox_records) - len(inbox_items),
+            "max_letters": queue_letters,
             "expires_days": days,
             "include_loop": bool(include_loop),
         }
@@ -366,6 +369,12 @@ def main(argv: list[str] | None = None) -> int:
         help="预签名 URL 有效期天数（默认 3650 天，约 10 年）",
     )
     parser.add_argument(
+        "--max-letters",
+        type=int,
+        default=MAX_QUEUE_LETTERS,
+        help="manifest.inbox 只保留最近 N 封新信（整封保留全部分页，默认 10）",
+    )
+    parser.add_argument(
         "--include-loop",
         action="store_true",
         help="可选：把 DB 中 loop=1 的历史循环信也发布到 manifest.loop（默认不发布，loop 为空）",
@@ -383,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
             args.device,
             config=config,
             expires_days=args.expires_days,
+            max_letters=args.max_letters,
             include_loop=args.include_loop,
         )
     except (OssError, ValueError, OSError, sqlite3.Error) as exc:
@@ -393,7 +403,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  outbox prefix: {result['outbox_prefix']}")
     print(
         f"  loop {result['loop_pages']} 页；inbox {result['inbox_pages']} 页"
-        f"（保留最近 {result['inbox_kept_notes']} 条，裁剪 {result['inbox_trimmed_pages']} 页）；"
+        f"（保留最近 {result['inbox_kept_notes']} 封 / 上限 {result['max_letters']} 封，"
+        f"裁剪 {result['inbox_trimmed_pages']} 页）；"
         f"上传 pages {result['pages_uploaded']} 个"
     )
     print(f"  manifest key: {result['manifest_key']}")

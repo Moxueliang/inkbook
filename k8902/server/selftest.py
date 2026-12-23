@@ -2134,10 +2134,10 @@ def check_oss_outbox() -> list[str]:
                 "发布到 OSS outbox 的 manifest 里。",
                 "设备只要拿着 outbox 的长期预签名 MANIFEST_URL，就可以自己读取 manifest "
                 "并下载对应页面的预签名 URL，不需要公网服务器。",
-                "普通笔记使用单调递增的 seq 编号，设备记录 last_inbox_seq 后就不会重复显示；"
-                "没有新的普通笔记时，设备保持当前画面（默认不推送历史循环信）。",
-                "每次发布都会保留最近一段时间内的普通笔记历史，旧的页可以从 manifest 中裁剪掉，"
-                "同时保持 seq 依然单调递增。",
+                "普通笔记使用单调递增的 seq 编号，设备记录 last_seq/max_seen_seq 后就不会重复显示；"
+                "没有新的普通笔记时自动轮询保持当前画面，手动侧键可循环最近 10 封队列。",
+                "每次发布都会按整封信保留最近 10 封新信环形队列，旧信从 manifest 中裁剪掉，"
+                "同时保持 seq 依然单调递增、多页长信不被截断。",
                 "这条测试笔记还会检查第一页、第二页的标题、落款和页码字段是否完整。",
             ]
         )
@@ -2383,42 +2383,115 @@ def check_oss_outbox() -> list[str]:
                     raise AssertionError(f"重新渲染的页面未上传：{page_key}")
                 validate_frame(objects[page_key]["data"])
 
-            # inbox 历史裁剪：保留最近 30 条/60 页，seq 仍单调，loop 仍完整
-            for index in range(29):
+            # 最近 10 封新信环形队列：先追加 9 封单页新信（连原有 2 封共 11 封），
+            # 再经 OSS inbox 同步 1 封多页长信（共 12 封），manifest 应只保留最近 10 封，
+            # 整封保留多页长信的全部分页，并按原 seq 升序排列。
+            ring_single_titles = [f"环形单页 {index}" for index in range(9)]
+            for index, title in enumerate(ring_single_titles):
                 resp = client.post(
                     f"/api/v1/invites/{invite}/messages",
                     json={
-                        "text": f"批量短笔记 {index}",
-                        "title": f"批量笔记 {index}",
+                        "text": f"环形队列单页新信 {index}",
+                        "title": title,
                         "from_label": "妈妈",
                         "kind": "note",
                     },
                 )
                 assert resp.status_code == 201, resp.get_json()
+            ring_long_title = "环形多页长信"
+            ring_long_text = "\n\n".join(
+                [
+                    "这是一封进入最近 10 封环形队列的多页长信，用于确认按信裁剪时"
+                    "不会把一封超过 150 字的多页信截掉一半。",
+                    "服务端会先按批次把同一封信的所有页聚在一起，再按入队顺序保留"
+                    "最近 10 封新信的全部分页，旧的整封信从 manifest 中剔除。",
+                    "所以 manifest.inbox 里这封信的每一页都应该连续出现，"
+                    "页码从 1 到 N 完整无缺，标题和来源保持一致，seq 保持单调递增。",
+                    "即使后来新的信把最旧的一封挤出去，这封多页信只要还在最近 10 封里，"
+                    "它的所有分页也必须完整保留，不能出现只留前一页或后一页的情况。",
+                    "设备端手动短按侧键会按 seq 顺序一页一页翻过这封多页信，"
+                    "翻到队列末尾后回到第一页循环；自动轮询仍只推送真正未读的新信。",
+                    "这封长信的正文需要足够长，确保实际渲染结果至少分成两页，"
+                    "从而让“整封保留全部分页”的断言有真实意义。",
+                    "如果这条断言失败，请检查 publish_oss.py 是否误按页数或旧上限裁剪，"
+                    "而不是按最近 10 封新信为单位保留整封信。",
+                    "—— 环形队列测试落款",
+                ]
+            )
+            ring_long_key = (
+                f"flash/love/devices/{device_id}/inbox/1797940009000-ringlong.json"
+            )
+            objects[ring_long_key] = {
+                "data": json.dumps(
+                    {
+                        "id": "ring-long",
+                        "device": device_id,
+                        "title": ring_long_title,
+                        "from_label": "爸爸",
+                        "text": ring_long_text,
+                        "kind": "note",
+                        "created": 1797940009000,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+                "last_modified": "2026-12-20T14:00:00.000Z",
+            }
+            ring_sync = sync_device_inbox(
+                tmp, device_id, config=config, logger=silent_logger
+            )
+            if ring_sync["imported"] != 1 or not ring_sync["items"]:
+                raise AssertionError(f"环形队列多页长信 OSS 同步失败：{ring_sync}")
+            ring_long_pages = len(ring_sync["items"][0]["message_ids"])
+            if ring_long_pages < 2:
+                raise AssertionError(
+                    f"环形队列多页长信应至少分页为 2 页：{ring_long_pages}"
+                )
+
             trimmed = publish_device(tmp, device_id, config=config, expires_days=3650)
             manifest3 = json.loads(objects[manifest_key]["data"].decode("utf-8"))
-            if len(manifest3["inbox"]) != 30:
+            expected_titles3 = ring_single_titles + [ring_long_title] * ring_long_pages
+            got_titles3 = [item["title"] for item in manifest3["inbox"]]
+            if got_titles3 != expected_titles3:
                 raise AssertionError(
-                    f"inbox 裁剪后应保留 30 条普通笔记：{len(manifest3['inbox'])}"
-                )
-            if trimmed["inbox_trimmed_pages"] != long_note_pages:
-                raise AssertionError(
-                    f"inbox 裁剪页数异常：{trimmed['inbox_trimmed_pages']} vs {long_note_pages}"
+                    f"12 封新信后 manifest.inbox 未按最近 10 封整封保留：{got_titles3}"
                 )
             if manifest3["loop"] != []:
                 raise AssertionError("裁剪 inbox 后 manifest.loop 仍应为空")
+            if trimmed["inbox_kept_notes"] != 10:
+                raise AssertionError(
+                    f"环形队列应保留 10 封新信：{trimmed['inbox_kept_notes']}"
+                )
+            if trimmed.get("max_letters") != 10:
+                raise AssertionError(f"publish 未报告默认 max_letters=10：{trimmed}")
+            expected_trimmed_pages = long_note_pages + 1
+            if trimmed["inbox_trimmed_pages"] != expected_trimmed_pages:
+                raise AssertionError(
+                    f"环形队列裁剪页数异常：{trimmed['inbox_trimmed_pages']} "
+                    f"vs {expected_trimmed_pages}"
+                )
             seqs3 = [item["seq"] for item in manifest3["inbox"]]
             if seqs3 != sorted(seqs3) or len(set(seqs3)) != len(seqs3):
                 raise AssertionError("裁剪后 inbox seq 不单调")
-            titles3 = [item["title"] for item in manifest3["inbox"]]
-            if "本地长笔记" in titles3 or "本地短笔记" not in titles3:
-                raise AssertionError("inbox 裁剪未保留最近 30 条普通笔记")
+            if any(title in got_titles3 for title in ("本地长笔记", "本地短笔记")):
+                raise AssertionError("环形队列裁剪未剔除最旧的整封信")
+            long_items = [it for it in manifest3["inbox"] if it["title"] == ring_long_title]
+            if [it["page_no"] for it in long_items] != list(range(1, ring_long_pages + 1)):
+                raise AssertionError("环形队列多页长信分页不完整")
+            if any(it["page_count"] != ring_long_pages for it in long_items):
+                raise AssertionError("环形队列多页长信 page_count 不完整")
+            for item in long_items:
+                page_key = f"flash/love/devices/{device_id}/outbox/pages/{item['id']}.bin"
+                if page_key not in objects:
+                    raise AssertionError(f"环形队列多页长信缺少页面：{page_key}")
+                validate_frame(objects[page_key]["data"])
             max_seq_before = max(seqs3)
+
+            # 再来一封新信：挤掉当前最旧的一封（环形单页 0），其余保持顺序与 seq 单调。
             resp = client.post(
                 f"/api/v1/invites/{invite}/messages",
                 json={
-                    "text": "裁剪后新笔记",
-                    "title": "裁剪后新笔记",
+                    "text": "环形队列最新到来的一封信",
+                    "title": "环形新信",
                     "from_label": "妈妈",
                     "kind": "note",
                 },
@@ -2426,15 +2499,121 @@ def check_oss_outbox() -> list[str]:
             assert resp.status_code == 201
             trimmed2 = publish_device(tmp, device_id, config=config, expires_days=3650)
             manifest4 = json.loads(objects[manifest_key]["data"].decode("utf-8"))
+            expected_titles4 = (
+                ring_single_titles[1:]
+                + [ring_long_title] * ring_long_pages
+                + ["环形新信"]
+            )
+            got_titles4 = [item["title"] for item in manifest4["inbox"]]
+            if got_titles4 != expected_titles4:
+                raise AssertionError(f"新信到来未正确挤掉最旧一封：{got_titles4}")
             seqs4 = [item["seq"] for item in manifest4["inbox"]]
-            if len(seqs4) != 30 or seqs4 != sorted(seqs4):
-                raise AssertionError("裁剪后新增笔记导致 inbox 异常")
+            if len(seqs4) != 8 + ring_long_pages + 1 or seqs4 != sorted(seqs4):
+                raise AssertionError("环形队列挤旧后 inbox 长度或 seq 异常")
             if max(seqs4) <= max_seq_before:
                 raise AssertionError("裁剪后新增笔记 seq 未保持递增")
-            if "裁剪后新笔记" not in [item["title"] for item in manifest4["inbox"]]:
+            if trimmed2["inbox_kept_notes"] != 10:
+                raise AssertionError("新信挤旧后应仍只保留 10 封新信")
+            if trimmed2["pages_uploaded"] < 8 + ring_long_pages + 1:
+                raise AssertionError("环形队列新信发布未上传保留页面")
+
+            # 重复 publish 幂等（环形队列裁剪状态也稳定）
+            seqs4_before = {item["id"]: item["seq"] for item in manifest4["inbox"]}
+            keys_before4 = set(objects)
+            publish_device(tmp, device_id, config=config, expires_days=3650)
+            manifest4b = json.loads(objects[manifest_key]["data"].decode("utf-8"))
+            if {item["id"]: item["seq"] for item in manifest4b["inbox"]} != seqs4_before:
+                raise AssertionError("环形队列重复 publish 后 inbox seq 变化")
+            if set(objects) != keys_before4:
+                raise AssertionError("环形队列重复 publish 产生了多余对象")
+
+            # --max-letters / max_letters 参数：可配置最近 N 封，且仍整封保留多页
+            custom = publish_device(
+                tmp, device_id, config=config, expires_days=3650, max_letters=3
+            )
+            manifest_custom = json.loads(objects[manifest_key]["data"].decode("utf-8"))
+            expected_custom_titles = (
+                [ring_single_titles[-1]]
+                + [ring_long_title] * ring_long_pages
+                + ["环形新信"]
+            )
+            if [item["title"] for item in manifest_custom["inbox"]] != expected_custom_titles:
+                raise AssertionError(
+                    f"max_letters=3 裁剪异常：{[i['title'] for i in manifest_custom['inbox']]}"
+                )
+            if custom["inbox_kept_notes"] != 3 or custom["max_letters"] != 3:
+                raise AssertionError(f"max_letters=3 统计异常：{custom}")
+            try:
+                publish_device(
+                    tmp, device_id, config=config, expires_days=3650, max_letters=0
+                )
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("max_letters=0 未被拒绝")
+
+            cli_publish_env = _seed_subprocess_env()
+            cli_publish = subprocess.run(
+                [
+                    sys.executable,
+                    str(SERVER_DIR / "publish_oss.py"),
+                    "--device",
+                    device_id,
+                    "--data-dir",
+                    tmp,
+                    "--max-letters",
+                    "2",
+                ],
+                capture_output=True,
+                text=True,
+                env=cli_publish_env,
+                timeout=120,
+            )
+            if cli_publish.returncode != 0:
+                raise AssertionError(
+                    f"publish_oss.py --max-letters 2 失败："
+                    f"{cli_publish.stderr}\n{cli_publish.stdout}"
+                )
+            if "MANIFEST_URL=https://" not in cli_publish.stdout:
+                raise AssertionError(f"publish_oss.py 输出异常：{cli_publish.stdout}")
+            manifest_cli = json.loads(objects[manifest_key]["data"].decode("utf-8"))
+            expected_cli_titles = [ring_long_title] * ring_long_pages + ["环形新信"]
+            if [item["title"] for item in manifest_cli["inbox"]] != expected_cli_titles:
+                raise AssertionError(
+                    f"publish_oss.py --max-letters 2 裁剪异常："
+                    f"{[i['title'] for i in manifest_cli['inbox']]}"
+                )
+            # 恢复默认 10 封环形队列 manifest，便于后续断言与守护进程测试
+            publish_device(tmp, device_id, config=config, expires_days=3650)
+            manifest_restored = json.loads(objects[manifest_key]["data"].decode("utf-8"))
+            if len(manifest_restored["inbox"]) != 8 + ring_long_pages + 1:
+                raise AssertionError("恢复默认环形队列 manifest 失败")
+            max_seq_before = max(item["seq"] for item in manifest_restored["inbox"])
+
+            # 再投一封新信确认裁剪后 seq 仍持续递增（保留最近 10 封）
+            resp = client.post(
+                f"/api/v1/invites/{invite}/messages",
+                json={
+                    "text": "环形队列继续新增的新信",
+                    "title": "环形续增新信",
+                    "from_label": "妈妈",
+                    "kind": "note",
+                },
+            )
+            assert resp.status_code == 201
+            trimmed3 = publish_device(tmp, device_id, config=config, expires_days=3650)
+            manifest5 = json.loads(objects[manifest_key]["data"].decode("utf-8"))
+            seqs5 = [item["seq"] for item in manifest5["inbox"]]
+            if len(seqs5) != 8 + ring_long_pages + 1 or seqs5 != sorted(seqs5):
+                raise AssertionError("裁剪后新增笔记导致环形队列 inbox 异常")
+            if max(seqs5) <= max_seq_before:
+                raise AssertionError("裁剪后新增笔记 seq 未保持递增")
+            if "环形续增新信" not in [item["title"] for item in manifest5["inbox"]]:
                 raise AssertionError("裁剪后新笔记未进入 manifest")
-            if trimmed2["pages_uploaded"] < 30:
-                raise AssertionError("裁剪后 publish 未上传保留页面")
+            if "环形单页 1" in [item["title"] for item in manifest5["inbox"]]:
+                raise AssertionError("裁剪后新笔记未挤掉最旧一封")
+            if trimmed3["inbox_kept_notes"] != 10:
+                raise AssertionError("环形队列续增后应仍保留 10 封新信")
 
             # 守护进程 --once：mock inbox -> sync -> publish -> manifest
             daemon_dir = tmp_path / "daemon-data"
@@ -2626,7 +2805,8 @@ def check_oss_outbox() -> list[str]:
             notes.append(
                 "OSS 直读：预签名 HTTPS URL 签名/有效期、publish outbox pages+manifest、"
                 "默认 manifest.loop 为空且不发布历史循环信、inbox seq 单调、"
-                "重复发布幂等、缺失点阵重渲染、inbox 裁剪后 seq 保持单调、"
+                "重复发布幂等、缺失点阵重渲染、最近 10 封新信环形队列（12 封只留最近 10 封、"
+                "多页信整封完整保留、新信挤掉最旧一封、裁剪后 seq 仍单调、--max-letters 可配置）、"
                 "love_local_daemon --once（仅新信）"
                 "（sync→publish、单实例锁、未配置不崩溃）全部通过"
             )
@@ -2728,13 +2908,39 @@ def check_firmware_fast_refresh() -> list[str]:
                 f"固件自动轮询 Lua 模拟失败 {scenario}：\n"
                 f"stdout={result.stdout}\nstderr={result.stderr}"
             )
+    ring_queue_script = SERVER_DIR / "test_ring_queue.lua"
+    ring_queue_scenarios = [
+        "cycle3",
+        "cycle_multipage",
+        "priority_new",
+        "trim10",
+        "legacy_cursor",
+        "auto_poll",
+    ]
+    for scenario in ring_queue_scenarios:
+        try:
+            result = subprocess.run(
+                [lua, str(ring_queue_script), str(firmware_dir), scenario],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise AssertionError(f"固件环形队列 Lua 模拟超时：{scenario}") from exc
+        if result.returncode != 0 or f"ok {scenario}" not in result.stdout:
+            raise AssertionError(
+                f"固件环形队列 Lua 模拟失败 {scenario}：\n"
+                f"stdout={result.stdout}\nstderr={result.stderr}"
+            )
     notes.append(
         "固件 Lua 模拟：A02 Fast v3 转换（36 种合法原生字节/172800 字节帧/非法帧/方向开关）、"
         "Luatools/luatos-cli .luac 优先与 .lua 回退加载、"
         "清底+A/B 双相刷新时序与 SPI 相位数据、快刷异常自动回退 epd 全刷、"
         "FAST_REFRESH 默认开启/false 关闭开关、旧服务端模式，"
         "以及自动轮询到点取新信/无新信只取 manifest/0 关闭/手动侧键重置计时/"
-        "自动轮询超时不误重启/电池 PSM+ 与 24 小时维护全部通过"
+        "自动轮询超时不误重启/电池 PSM+ 与 24 小时维护，"
+        "以及最近 10 封环形队列（多页循环/新信优先/裁剪回绕/旧 cursor 兼容/自动轮询只推新信）"
+        "全部通过"
     )
     return notes
 

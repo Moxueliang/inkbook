@@ -6,7 +6,7 @@
 -- 1) OSS 直读模式（config.lua 填 MANIFEST_URL 时优先）：
 --   GET  {MANIFEST_URL}（长期 HTTPS 预签名 URL，不带 Authorization）
 --   GET  {page.url}     -> /ram/love_picture.bin（预签名 URL）
---   本地 fskv 记录 last_inbox_seq 与 loop_index，不 POST ack。
+--   本地 fskv 记录 last_seq / max_seen_seq（及 loop_index），不 POST ack。
 -- 2) 自建服务端模式（MANIFEST_URL 为空时回退）：
 --   GET  {BASE_URL}/api/v1/devices/{imei}/next
 --   GET  {BASE_URL}{image_url}              -> /ram/love_picture.bin
@@ -17,10 +17,17 @@
 --   快刷失败（BUSY 超时/SPI 异常/帧非法等）自动回退到 epd 全刷，保证不黑屏/不花屏。
 --
 -- v0.2.3 自动轮询：OSS 直读模式在 USB 在线/保持常规模式时，每 AUTO_POLL_SECONDS
--- （默认 300 秒，0 关闭）自动 GET manifest；只有 inbox 有 seq > last_inbox_seq
--- 的新页时才下载、快刷并推进 cursor，无新信只取 manifest 后保持当前画面。
+-- （默认 300 秒，0 关闭）自动 GET manifest；只有 inbox 有 seq > max_seen_seq
+-- 的真正未读新页时才下载、快刷并推进 cursor，无新信只取 manifest 后保持当前画面。
 -- 电池拔出后仍按原逻辑进入 PSM+（默认不在电池模式下轮询），自动轮询超时不会触发
 -- PSM+ 进入超时的重启逻辑。
+--
+-- v0.2.4 最近 10 封新信环形队列：manifest.inbox 由服务端裁剪为最近 10 封新信
+-- （整封保留多页）。手动短按侧键永远切到队列“下一封”：优先显示 seq > max_seen_seq
+-- 的未读新信（最早一页），没有新信时按 seq 顺序找下一条 seq > last_seq 的页，
+-- 到队尾后回到第一页循环（last_seq 不在 manifest 中时也能回到现存第一页）；
+-- 显示后同时更新 last_seq 与 max_seen_seq。自动轮询/开机取信仍只取从未读过的
+-- 真正新信（seq > max_seen_seq），没有新信不下载、不刷屏、不循环旧信。
 --
 -- 仅依赖固件内置 API（sys/http/json/socket/pm/fskv/gpio/hmeta/epd/mcu/io），
 -- 不依赖 excloud / libfota3 / httpplus，也不连接 EBOOK 平台。
@@ -39,6 +46,7 @@ local DEFAULT_PICTURES = {
 }
 local DISPLAYED_KEY = "love_has_image"
 local OSS_INBOX_SEQ_KEY = "love_oss_last_seq"
+local OSS_INBOX_MAX_SEQ_KEY = "love_oss_max_seq"
 local OSS_LOOP_INDEX_KEY = "love_oss_loop_index"
 local PANEL_POWER = 22
 local PANEL_SIGNALS = {8, 9, 10, 11, 2, 1}
@@ -379,9 +387,13 @@ local function fetch_manifest()
     return decoded
 end
 
--- OSS 直读模式：优先未读 inbox 页（seq > last_inbox_seq），否则循环 loop 页。
--- inbox_only=true 用于自动轮询：没有新 inbox 页时不回退 loop 页，直接返回并保持当前画面。
-local function refresh_from_oss(remember_displayed, inbox_only)
+-- OSS 直读模式：
+--   mode="manual"：手动侧键——先取最早未读新信（seq > max_seen_seq），否则按 seq
+--                  顺序切到下一封（seq > last_seq），到队尾回到第一页循环；inbox 为空时
+--                  保留 manifest.loop 兼容回退。
+--   mode="new"：开机取信/自动轮询——只显示真正未读新信（seq > max_seen_seq），
+--               没有新信不下载、不刷屏、不循环旧信，直接保持当前画面。
+local function refresh_from_oss(remember_displayed, mode)
     if not config_ready() then return false end
     mobile.flymode(0, false)
     if not wait_for_4g(WAIT_4G_SECONDS) then
@@ -392,20 +404,49 @@ local function refresh_from_oss(remember_displayed, inbox_only)
     local manifest = fetch_manifest()
     if not manifest then return false end
 
+    local only_new = mode == "new"
     local selected, next_loop_index = nil, nil
     local inbox = type(manifest.inbox) == "table" and manifest.inbox or {}
-    local last_seq = fskv_get_number(OSS_INBOX_SEQ_KEY, 0)
+    local pages = {}
     for _, page in ipairs(inbox) do
         if type(page) == "table" then
             local seq = tonumber(page.seq)
-            if seq and seq > last_seq and valid_oss_url(page.url) then
-                selected = { page = page, source = "inbox", seq = seq }
-                break
+            if seq and valid_oss_url(page.url) then
+                pages[#pages + 1] = { page = page, seq = seq }
             end
         end
     end
+    table.sort(pages, function(a, b) return a.seq < b.seq end)
 
-    if not selected and not inbox_only then
+    local last_seq = fskv_get_number(OSS_INBOX_SEQ_KEY, 0)
+    -- 旧固件只存 last_seq：首次升级时把 max_seen_seq 初始化为 last_seq，
+    -- 不把已经看过的旧页误判成新信。
+    local max_seen_seq = fskv_get_number(OSS_INBOX_MAX_SEQ_KEY, last_seq)
+    if max_seen_seq < last_seq then max_seen_seq = last_seq end
+
+    -- 1) 优先显示最早一页真正未读的新信（即使设备正在循环旧队列）。
+    for _, item in ipairs(pages) do
+        if item.seq > max_seen_seq then
+            selected = { page = item.page, source = "inbox", seq = item.seq }
+            break
+        end
+    end
+
+    if not selected and not only_new then
+        -- 2) 没有新信：手动侧键按 seq 顺序切到下一封，到队尾回到第一页循环。
+        for _, item in ipairs(pages) do
+            if item.seq > last_seq then
+                selected = { page = item.page, source = "inbox", seq = item.seq }
+                break
+            end
+        end
+        if not selected and #pages > 0 then
+            selected = { page = pages[1].page, source = "inbox", seq = pages[1].seq }
+        end
+    end
+
+    if not selected and not only_new then
+        -- 3) 兼容旧 manifest.loop：仅当 inbox 没有可显示页且手动取信时使用。
         local loop = type(manifest.loop) == "table" and manifest.loop or {}
         local count = #loop
         if count > 0 then
@@ -421,7 +462,7 @@ local function refresh_from_oss(remember_displayed, inbox_only)
     end
 
     if not selected then
-        if inbox_only then
+        if only_new then
             log.info(TAG, "no new inbox message, keep current picture")
         else
             log.info(TAG, "manifest has no displayable page, keep current picture")
@@ -444,7 +485,10 @@ local function refresh_from_oss(remember_displayed, inbox_only)
     end
     if remember_displayed then remember_displayed("love") end
     if selected.source == "inbox" then
+        local next_max = max_seen_seq
+        if selected.seq > next_max then next_max = selected.seq end
         fskv_save_number(OSS_INBOX_SEQ_KEY, selected.seq)
+        fskv_save_number(OSS_INBOX_MAX_SEQ_KEY, next_max)
         log.info(TAG, "displayed oss inbox", tostring(page.id), selected.seq, ms, "ms")
     else
         fskv_save_number(OSS_LOOP_INDEX_KEY, next_loop_index)
@@ -454,9 +498,10 @@ local function refresh_from_oss(remember_displayed, inbox_only)
 end
 
 -- 返回 true 表示成功显示并 ack；否则保持屏幕现有画面。
-local function refresh_from_love(remember_displayed, inbox_only)
+-- mode: "manual"（手动侧键环形队列）或 "new"（开机/自动轮询只取未读新信）。
+local function refresh_from_love(remember_displayed, mode)
     if OSS_MODE then
-        return refresh_from_oss(remember_displayed, inbox_only)
+        return refresh_from_oss(remember_displayed, mode)
     end
     if not config_ready() then return false end
     local imei = device_id()
@@ -624,8 +669,8 @@ sys.taskInit(function()
         end
     end
 
-    local function refresh_and_remember()
-        refresh_from_love(remember_displayed)
+    local function refresh_and_remember(mode)
+        refresh_from_love(remember_displayed, mode)
     end
 
     local last_poll_tick = mcu.ticks()
@@ -640,7 +685,7 @@ sys.taskInit(function()
 
     local function auto_poll_once()
         log.info(TAG, "auto poll check")
-        local displayed = refresh_from_love(remember_displayed, true)
+        local displayed = refresh_from_love(remember_displayed, "new")
         last_poll_tick = mcu.ticks()
         log.info(TAG, "auto poll finished", displayed and "displayed new page" or "no new page")
     end
@@ -649,13 +694,13 @@ sys.taskInit(function()
         accept_short = false
         if refresh_requested then
             refresh_requested = false
-            refresh_and_remember()
+            refresh_and_remember("manual")
         end
     end
 
     if normal_boot then
         -- 开机：喂狗/开 4G 后尝试取一封新信；没有新信或失败则保持现有画面。
-        refresh_and_remember()
+        refresh_and_remember("new")
     end
 
     if not display_state and (normal_boot or powerkey_wake) then
@@ -683,7 +728,7 @@ sys.taskInit(function()
         elseif refresh_requested then
             accept_short = false
             refresh_requested = false
-            refresh_and_remember()
+            refresh_and_remember("manual")
             -- 手动侧键刷新完成后重新从 0 计下次自动轮询。
             last_poll_tick = mcu.ticks()
         else

@@ -1,7 +1,7 @@
-# 合宙 K8902 电子工牌适配（v0.2.3 MVP：大字信笺 + 默认 A02 Fast v3 快刷 + 插电自动查新信）
+# 合宙 K8902 电子工牌适配（v0.2.4 MVP：大字信笺 + 默认 A02 Fast v3 快刷 + 最近 10 封新信环形队列）
 
 > 这是「来自爱的信」在 **合宙 K8902 电子工牌（Air8902 V0 / Air780EHM）** 上的第一个可烧录 MVP：
-> LuatOS Lua 固件负责联网取图、刷六色墨水屏、插电/醒着时每 5 分钟自动查新信并按侧键取下一封；Python 服务端负责把来信渲染成
+> LuatOS Lua 固件负责联网取图、刷六色墨水屏、侧键循环最近 10 封新信、插电/醒着时每 5 分钟自动查新信；Python 服务端负责把来信渲染成
 > 172800 字节的 6 色 4-bit 点阵并投递到设备。
 >
 > **重要：本版本已在真机验证 A02 Fast v3 快刷（`.luac` 加载成功、约 6.8 秒，主人已确认观感正常）并默认开启；
@@ -30,8 +30,8 @@
 | 帧大小 | `720 × 480 / 2 = 172800` 字节，4-bit 六色索引，2 像素/字节 |
 | 颜色索引 | `0x0` 黑、`0x1` 白、`0x2` 黄、`0x3` 红、`0x5` 蓝、`0x6` 绿（`0x4` 非法） |
 | 刷新 | OSS 直读默认 A02 Fast v3 双相快刷（`FAST_REFRESH=true`，K8902 真机实测约 6.8 秒，主人已确认观感正常；设 `false` 可回退全刷约 30 秒）；之后 `panel:sleep(epd.SLEEP_DEEP)` |
-| 自动查新信 | OSS 直读且 USB 在线/保持常规模式时每 `AUTO_POLL_SECONDS`（默认 300 秒，0 关闭）自动 GET manifest；只有 inbox 有新页才下载快刷，无新信不刷屏 |
-| 侧键 | `gpio.PWR_KEY` 低电平按下；短按（< 3 秒）取下一封，长按用于开机/唤醒 |
+| 自动查新信 | OSS 直读且 USB 在线/保持常规模式时每 `AUTO_POLL_SECONDS`（默认 300 秒，0 关闭）自动 GET manifest；只有 `seq > max_seen_seq` 的真正新信才下载快刷，无新信不刷屏、不循环旧信 |
+| 侧键 | `gpio.PWR_KEY` 低电平按下；短按（< 3 秒）循环切到最近 10 封新信环形队列的下一封（未读新信优先，队尾回到第一页），长按用于开机/唤醒 |
 | USB 检测 | `gpio.WAKEUP1`（VBUS 插入为高） |
 | 外置看门狗 | GPIO24（喂狗反相波形见 `fromlove.lua` / 出厂 `gallery.lua`） |
 
@@ -80,6 +80,7 @@ k8902/
 │   ├── love_local_daemon.py      # 本机轮询：OSS inbox 同步 → 渲染入队 → 发布 OSS outbox
 │   ├── test_fast_refresh.lua     # Lua 5.3 模拟测试：快刷帧转换/时序/回退/开关/旧服务端
 │   ├── test_auto_poll.lua        # Lua 5.3 模拟测试：自动轮询/超时分类/手动重置/PSM+/维护
+│   ├── test_ring_queue.lua       # Lua 5.3 模拟测试：最近 10 封新信环形队列/新信优先/裁剪回绕/自动轮询
 │   ├── selftest.py               # 渲染自检 + API 全链路自检；可生成样例
 │   ├── templates/send.html       # /send/<invite_token> 投递页
 │   ├── requirements.txt          # Flask>=3.0、Pillow>=10.0
@@ -101,9 +102,13 @@ k8902/
 3. 正常开机或侧键短按唤醒时（**OSS 直读模式**，即 `config.lua` 的 `MANIFEST_URL` 非空时优先）：
    - `GET {MANIFEST_URL}`（长期 HTTPS 预签名 URL，**不带 Authorization**）取 `outbox/manifest.json`，
      要求 `200` 且是合法 JSON；失败或空 manifest 保持当前画面；
-   - 先找 `manifest.inbox` 中第一条 `seq > last_inbox_seq` 的页（`last_inbox_seq` 存在 `fskv`）；
-     没有未读 inbox 页时，如 `manifest.loop` 非空才按 `loop_index % #loop` 取循环页
-     （默认 `loop` 为空，没有新信时保持当前画面）；显示成功后分别推进对应 cursor；
+   - `manifest.inbox` 是服务端维护的**最近 10 封新信环形队列**（新信进队、最旧整封挤出，
+     多页信整封保留全部分页）。本地 `fskv` 记录 `love_oss_last_seq`（当前环形 cursor）与
+     `love_oss_max_seq`（已见过的最大 seq，旧固件只存 `love_oss_last_seq` 时自动兼容初始化）；
+   - **手动短按侧键**永远切到下一封并刷屏：先找 `seq > max_seen_seq` 的未读新信最早一页
+     （新信优先，即使正在循环旧队列）；没有新信时按 seq 顺序找 `seq > last_seq` 的下一页；
+     到队尾则回到 `manifest.inbox` 第一页循环；显示后更新 `last_seq` 与 `max_seen_seq`；
+     `manifest.loop` 仅作为兼容回退（inbox 为空且手动取信时），默认 `loop` 为空时忽略；
    - 用页里的预签名 `url` 下载 **172800** 字节点阵到 `/ram/love_picture.bin`（不带 Authorization），
      沿用重试/尺寸校验；成功后保存 cursor，**不再 POST ack**；
    - 刷屏路径：OSS 直读默认启用 **A02 Fast v3 双相快刷**（`config.FAST_REFRESH=false` 时才关闭；
@@ -125,11 +130,14 @@ k8902/
    - `204`（无新信）、网络失败、图片大小不对或绘制失败：**保持屏幕现有画面**，只打日志，不刷屏。
 5. 首次开机且从未显示过画面（`fskv` 中无 `love_has_image`）时，尝试显示 `res/default_love.bin`
    预置默认画面；找不到默认 bin 时跳过并记日志。
-6. **自动轮询（v0.2.3，OSS 直读模式）**：设备插着 USB / 保持常规模式（醒着）时，主循环每
+6. **自动轮询（v0.2.3+ / 环形队列 v0.2.4，OSS 直读模式）**：设备插着 USB / 保持常规模式（醒着）时，主循环每
    `AUTO_POLL_SECONDS`（默认 300 秒，设为 0 关闭）自动取一次 manifest：
-   - 只有 `manifest.inbox` 存在 `seq > last_inbox_seq` 的新页时，才下载该页、快刷并推进 `last_inbox_seq`；
-   - 没有新信时只 `GET {MANIFEST_URL}`，**不下载、不刷屏、不推进 inbox/loop cursor**，保持当前画面
+   - 只有 `manifest.inbox` 存在 `seq > max_seen_seq` 的真正未读新页时，才下载该页、快刷并更新
+     `last_seq`/`max_seen_seq`；有新信只显示新信，不因为环形队列而翻旧信；
+   - 没有新信时只 `GET {MANIFEST_URL}`，**不下载、不刷屏、不循环旧信、不推进 cursor**，保持当前画面
      （自动轮询不会回退去刷 `manifest.loop` 循环页）；
+   - **开机取信**同样只取真正未读的新信（`seq > max_seen_seq`），没有新信保持当前画面；
+     手动侧键短按才按环形队列循环翻旧信/新信；
    - 自动轮询与侧键手动刷新都在同一个主任务里串行执行，不会并发重入；手动侧键刷新完成后，
      自动轮询计时重新从 0 开始；侧键按下由事件立即唤醒 `sys.waitUntil`，不会被轮询间隔拖慢；
    - 主循环用独立的 wait 超时类型区分「自动轮询到点」「PSM+ 进入超时」「24 小时维护到期」：
@@ -159,8 +167,9 @@ cp config.lua.example config.lua
 - `DEVICE_TOKEN`：服务端为该设备生成的设备令牌（`python3 app.py --list` 或创建设备时打印）；
 - `REQUEST_TIMEOUT_MS`、`DOWNLOAD_TIMEOUT_MS`、`WAIT_4G_SECONDS`：可选超时参数。
 - `AUTO_POLL_SECONDS`：可选，**默认 `300`**（5 分钟），`0` 表示关闭自动轮询；只在 OSS 直读模式
-  （`MANIFEST_URL` 非空）且 USB 在线/保持常规模式时生效。到点只 `GET manifest`，有 inbox 新页才
-  下载+快刷+推进 cursor；无新信不下载、不刷屏。电池模式仍进入 PSM+，默认靠侧键查看：
+  （`MANIFEST_URL` 非空）且 USB 在线/保持常规模式时生效。到点只 `GET manifest`，有
+  `seq > max_seen_seq` 的新信才下载+快刷+推进 cursor；无新信不下载、不刷屏、不循环旧信。
+  手动短按侧键则总是按最近 10 封环形队列切到下一封（新信优先）。电池模式仍进入 PSM+，默认靠侧键查看：
   ```lua
   AUTO_POLL_SECONDS = 300,      -- 插电/醒着每 5 分钟自动查新信；0 关闭
   ```
@@ -208,7 +217,9 @@ cp config.lua.example config.lua
   172800 字节帧长度、非法帧拒绝、方向开关、清底/A/B 发送数据、快刷异常回退全刷、`FAST_REFRESH` 开关和
   旧服务端模式；`test_auto_poll.lua` 模拟主循环，覆盖自动轮询到点取新信/无新信只取 manifest/
   `AUTO_POLL_SECONDS=0` 关闭/手动侧键刷新重置计时/自动轮询超时不误重启/电池 PSM+ 进入与超时重启/
-  24 小时维护喂狗；`selftest.py` 检测到 `lua5.3` 时自动运行全部场景（含默认开启、`.luac` 优先与 `.lua` 回退）。
+  24 小时维护喂狗；`test_ring_queue.lua` 覆盖最近 10 封环形队列（3 封/多页循环、新信优先、
+  裁剪后 last_seq 指向旧页时回到现存第一页、旧 cursor 兼容、自动轮询只推新信）；
+  `selftest.py` 检测到 `lua5.3` 时自动运行全部场景（含默认开启、`.luac` 优先与 `.lua` 回退）。
 
 ### Luatools 烧录步骤（按出厂流程整理；A02 Fast v3 快刷已在真机验证）
 
@@ -296,14 +307,17 @@ python3 app.py --create-device 861234567890123 --name 我的工牌 --label 宝�
   均衡分页、页码 `1/N`），设备侧键逐页翻看；一页内能放下的信则自动用更大字号填充，不会出现大片空白。
   旧的 `render_message` 短消息渲染器与历史样例保留用于兼容测试，新投递/OSS 新信都走大字信笺渲染。
 - **只推送新信（默认不再推送 11 封历史信）**：默认发布/OSS 直读流程只处理 Flash 通过 OSS inbox 上传的
-  新信或新投递接口收到的新信，`manifest.loop` 默认空，没有新信时设备保持当前画面。
+  新信或新投递接口收到的新信，`manifest.loop` 默认空；`manifest.inbox` 是**最近 10 封新信环形队列**
+  （新信进队、最旧整封挤出，多页信整封保留全部分页），没有新信时自动轮询/开机保持当前画面，
+  手动侧键循环翻看队列。`publish_oss.py` 可用 `--max-letters N` 调整保留封数（默认 10）。
   `seed_letters.py` 仍作为**可选的通用批量导入工具**保留（可指定 `--json <letters.json> --device <imei>`），
   但本次默认流程**不导入/不发布 11 封历史信**；`publish_oss.py --include-loop` 仅在显式需要时才发布
   DB 中 `loop=1` 的循环队列。设备端仍保留 `manifest.loop` 循环读取能力与旧服务端 `/next` 的
   loop 队列/优先级逻辑作为可选能力。
 - **排队优先级（服务端回退模式仍保留）**：`/next` 先取 `loop=0` pending（普通/note/OSS 来信），
   没有时再取最早 `loop=1` pending；全部读完且存在 `loop=1` 已 ack 时才会循环重置。OSS 直读模式按
-  `manifest.inbox` 的 `seq` 顺序显示新信，多页笔记按页顺序显示，没有未读新信时返回 false 保持当前画面。
+  `manifest.inbox` 的 `seq` 顺序显示新信，多页笔记按页顺序显示；手动侧键按环形队列循环（未读新信优先，
+  队尾回到第一页），自动轮询/开机只显示 `seq > max_seen_seq` 的真正未读新信，没有新信返回 false 保持当前画面。
 - **Flash / 手机投递调用方式**：知道投信链接里的 `invite_token` 后，直接
   `POST /api/v1/invites/<invite_token>/messages`，JSON 字段为 `text`（必填，1–150 字）、
   `from_label`（可选，如 `爸爸`/`宝贝`）、`title`（可选，≤100 字）、
@@ -425,20 +439,24 @@ Inbox JSON 示例：
 - `loop`：**默认空数组**。本次默认不推送 11 封历史循环信；只有显式传 `--include-loop` 时才把 DB 中
   `loop=1` 的循环队列按顺序平铺发布，设备保留 `loop_index % #loop` 循环读取能力作为可选功能。
 - `inbox`：`loop=0` 的新信页（Flash OSS inbox 同步或新投递接口写入），按 `seq` 升序排列。`seq` 是持久化在本地 DB
-  `outbox_seq` 表的单调递增序号（同一多页笔记按页递增），重复发布保持稳定；发布时保留最近
-  30 条普通笔记且最多约 60 页，旧页可从 manifest 裁剪，裁剪后剩余 `seq` 仍保持单调。
+  `outbox_seq` 表的单调递增序号（同一多页笔记按页递增），重复发布保持稳定；发布时只保留最近
+  10 封新信（`--max-letters` 可配置）组成的环形队列，按“信”为单位整封保留全部分页（不会截断多页长信），
+  更旧的整封信从 `manifest.inbox` 剔除但 DB/outbox 历史对象保留，裁剪后剩余 `seq` 仍保持单调递增。
+  设备手动侧键在这个队列里循环翻页，新信到来时优先显示未读新信。
 - **发布命令**：
 
   ```bash
   cd k8902/server
   python3 publish_oss.py --device <真机IMEI> --data-dir <数据目录> \
-    [--env-file <.env或oss.env>] [--prefix flash] [--expires-days 3650] [--include-loop]
+    [--env-file <.env或oss.env>] [--prefix flash] [--expires-days 3650] \
+    [--max-letters 10] [--include-loop]
   ```
 
   也可写 `--device-id`。脚本默认只读取本地 DB 中 `loop=0` 的新信（Flash inbox 同步入队或新投递接口写入），
   `manifest.loop` 输出空数组；把 `data/images/<message_id>.bin`（缺失/损坏时自动重新渲染并写回）上传到
   outbox/pages/，生成并上传 manifest，最后打印 `MANIFEST_URL=...`（默认 3650 天有效，指向 manifest.json 的
   HTTPS 预签名 URL）。重复 publish 覆盖同一批 page key 与 manifest，不产生重复对象/inbox 条目，`seq` 稳定。
+  `--max-letters` 控制环形队列保留的新信封数（默认 10；按整封信保留全部分页）。
   `--include-loop` 仅供可选的历史循环队列使用，默认不要加（不会上传历史 11 封信页面）。
   OSS 上传仍使用 V1 header 签名（`oss_put_object`）。
 - **本机轮询守护进程**（不绑定公网端口，不需要 Flask 常驻）：
@@ -453,12 +471,17 @@ Inbox JSON 示例：
   `publish_oss.publish_device()` 发布 outbox；打印每轮同步/发布统计与 `MANIFEST_URL`。
   同一数据目录同时只允许一个实例（锁文件 `<data-dir>/love_local_daemon.lock`，flock 排他锁）。
   OSS 未配置、网络失败或单轮异常不会崩溃，会打印错误并在下一轮重试；新笔记进入 inbox 后，
-  下一轮即可在 manifest.inbox 中看到，`manifest.loop` 默认为空；没有新信时设备保持当前画面。
+  下一轮即可在 manifest.inbox 中看到，`manifest.loop` 默认为空；服务端只保留最近 10 封新信，
+  没有新信时自动轮询/开机保持当前画面，手动侧键仍可循环队列。
 - **固件配置**：把 `publish_oss.py` 打印的 `MANIFEST_URL` 填入本机
   `k8902/firmware/config.lua` 的 `MANIFEST_URL`（示例见 `config.lua.example`），重新烧录/更新脚本即可。
-  设备选择规则：先找 `inbox` 中第一条 `seq > last_inbox_seq` 的页并显示，成功后把
-  `last_inbox_seq` 存到 fskv；没有未读 inbox 页时用 `loop_index % #loop` 从 `loop` 取页，
-  成功后更新 `loop_index` 回到循环下一张（`loop` 默认空，此时没有可显示页则保持当前画面）；
+  设备选择规则：
+  - **手动短按侧键**：先在 `inbox` 找最早一页 `seq > max_seen_seq` 的未读新信；没有新信时按 seq
+    顺序找第一条 `seq > last_seq` 的页，到队尾回到 `inbox` 第一页循环；显示后同时更新
+    `love_oss_last_seq` 与 `love_oss_max_seq`（旧固件只有 `love_oss_last_seq` 时自动兼容）；
+  - **自动轮询/开机取信**：只显示 `seq > max_seen_seq` 的真正未读新信，没有新信不下载、不刷屏、
+    不循环旧信、保持当前画面；
+  - `manifest.loop` 保留兼容：默认空时忽略，仅 inbox 无可用页且手动取信时按 `loop_index % #loop` 取页；
   成功后不再 POST ack。失败不推进 cursor、保持当前画面。
   `MANIFEST_URL` 留空时保留旧的 `BASE_URL`/`DEVICE_TOKEN` 服务端模式，方便回退与本地测试。
 - **本机发布新信到 OSS 并写入 `MANIFEST_URL` 的完整步骤**：
@@ -606,7 +629,9 @@ python3 selftest.py --write-samples
    墨水屏完成刷屏（OSS 直读模式默认走 A02 Fast v3 快刷，真机实测约 6.8 秒，主人已确认观感正常；设 `FAST_REFRESH=false` 可回退全刷约 30 秒，日志见 `fast clear/A/B/total ... ms`）；
 6. 服务端侧验证：`python3 app.py --list` 或查看数据库，消息状态应为 `acked`；再次 `curl .../next` 返回 `204`；
    再发一封 → 再短按侧键 → 屏幕更新为下一封；
-7. 无新信（`204`）或网络失败时短按，屏幕保持原画面不变；拔出 USB 空闲后设备进入 PSM+，再短按侧键应唤醒取信。
+7. OSS 直读模式下，只要 `manifest.inbox`（最近 10 封新信环形队列）里有信，每次短按侧键都会切到下一封并刷屏
+   （有新信先显示未读新信，到队尾回到第一页循环）；自动轮询/开机没有真正新信时保持当前画面。
+   旧服务端模式无新信（`204`）或网络失败时短按保持原画面；拔出 USB 空闲后设备进入 PSM+，再短按侧键应唤醒取信。
    插着 USB 保持常规模式时，OSS 直读模式下无需按侧键，等待 `AUTO_POLL_SECONDS` 到点会自动查新信；
    日志应出现 `auto poll check` → `manifest 200`，有新信时再出现 `download 200`、`displayed fast oss page`、
    `displayed oss inbox` 并推进 cursor；无新信时只有 `manifest 200` 与 `no new inbox message, keep current picture`。
@@ -631,7 +656,8 @@ OSS inbox 使用本地 mock OSS HTTP 服务验证了 V1 签名 List/Get/Put、`/
 重复 sync 去重、新 key 再入队、坏 JSON 跳过、同步失败不阻塞 `/next`，以及 `oss_inbox.py` CLI 与
 `upload_letters_to_oss.py`；OSS 直读模式使用 mock OSS 验证了 HTTPS 预签名 URL 签名与有效期、
 `publish_oss.py` 默认 `manifest.loop=[]` 且不上传历史循环信、inbox 持久化 seq 单调、重复发布幂等、
-缺失点阵重新渲染、裁剪 inbox 后 seq 仍单调、`love_local_daemon.py --once` 仅同步发布新信、
+缺失点阵重新渲染、最近 10 封新信环形队列（12 封后只留最近 10 封且多页信整封完整保留、
+新信挤掉最旧一封、裁剪后 seq 仍单调、`--max-letters` 可配置）、`love_local_daemon.py --once` 仅同步发布新信、
 单实例锁与 OSS 未配置不崩溃；
 `selftest.py` 的 API 全链路仍通过，
 真实启动 Flask 后用 curl 跑通发信（JSON/表单）→ `next` → 下载 172800 字节 → `ack` → `204`；
@@ -640,7 +666,9 @@ Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境�
 回退加载顺序、默认开启/false 关闭开关、快刷异常自动回退全刷以及旧服务端模式不加载快刷驱动；
 `test_auto_poll.lua` 验证了自动轮询到点下载+快刷+推进 cursor、无新信只 GET manifest 不下载不刷屏、
 `AUTO_POLL_SECONDS=0` 不轮询、手动侧键刷新后重置计时、自动轮询/24 小时维护 wait 超时不误重启、
-电池模式仍进入 PSM+ 且 PSM+ 进入超时照常重启。
+电池模式仍进入 PSM+ 且 PSM+ 进入超时照常重启；`test_ring_queue.lua` 验证了最近 10 封环形队列的
+手动循环（3 封/多页、新信优先、裁剪后 last_seq 指向旧页回到现存第一页、旧 cursor 兼容）以及
+自动轮询只推新信、不翻旧队列。
 
 ---
 
@@ -654,7 +682,7 @@ Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境�
   主人已确认水墨信笺观感正常；若朝向与全刷不同可用
   `FAST_ROTATE_180`/`FAST_SWAP_NIBBLES`/`FAST_REVERSE_BYTES` 校准，观感或耗时不符合预期可改回
   `FAST_REFRESH=false` 走全刷；快刷异常会自动回退全刷。
-- **无 OTA / 电量上报**：v0.2.3 不接 `libfota3`、`excloud` 或 EBOOK 平台，也不上报电池电压；升级靠 Luatools 重新烧录脚本。
+- **无 OTA / 电量上报**：v0.2.4 不接 `libfota3`、`excloud` 或 EBOOK 平台，也不上报电池电压；升级靠 Luatools 重新烧录脚本。
   固件保留上游 `libs/exepd_ist7601.lua` 作为参考，并新增 `libs/a02fast_ist7601.lua` 作为默认 A02 Fast v3 快刷（可配置关闭）。
 - **无漂流瓶后台 / 多用户**：服务端是本地 M1/MVP 子集，没有账号体系、漂流瓶先审后发、举报、限流、消息过期与
   生产级鉴权、HTTPS 终止；投递页链接泄露等同于发信权限，请只在可信网络/自托管环境演示。
