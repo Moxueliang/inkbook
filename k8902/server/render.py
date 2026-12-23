@@ -160,23 +160,26 @@ BODY_SIZE_STEP = 2
 PUNCT_LAYOUT_MIN_SIZE = 32
 LINE_HEIGHT_RATIO = 1.55
 
-# 长信分页版式：正文缩小到 24px，每页约 10 行、100–180 字，保留底部水墨装饰与页脚。
-LONG_BODY_FONT_SIZE = 24
-LONG_LINE_HEIGHT = round(LONG_BODY_FONT_SIZE * LINE_HEIGHT_RATIO)  # 37
-LONG_BODY_TOP = BODY_TOP
-LONG_BODY_BOTTOM = BODY_BOTTOM
-LONG_BODY_MAX_HEIGHT = LONG_BODY_BOTTOM - LONG_BODY_TOP  # 408
-LONG_MAX_LINES = 10
-LONG_PARAGRAPH_GAP = 4
-LONG_HEADER_FROM_Y = 44
-LONG_HEADER_FROM_FONT_SIZE = 17
-LONG_HEADER_SEAL_SIZE = 20
-LONG_TITLE_Y = 84
-LONG_TITLE_MAX_SIZE = 24
-LONG_TITLE_MIN_SIZE = 16
-LONG_FOOTER_TEXT_SIZE = 15
-LONG_FOOTER_PAGE_SIZE = 24
-LONG_FOOTER_MARGIN_X = 40
+# 长信分页版式：正文 20px、每页约 15 行 / 220–280 字，缩小左右边距提高信息密度，
+# 同时保留页眉标题、页脚页码与底部水墨装饰，避免墨水屏全刷一页 30 秒时翻太多次。
+LONG_BODY_MARGIN_X = 30
+LONG_BODY_MAX_WIDTH = DESIGN_WIDTH - 2 * LONG_BODY_MARGIN_X  # 420
+LONG_BODY_FONT_SIZE = 20
+LONG_LINE_HEIGHT = 27
+LONG_BODY_TOP = 128
+LONG_BODY_BOTTOM = 548
+LONG_BODY_MAX_HEIGHT = LONG_BODY_BOTTOM - LONG_BODY_TOP  # 420
+LONG_MAX_LINES = 15
+LONG_PARAGRAPH_GAP = 1
+LONG_HEADER_FROM_Y = 38
+LONG_HEADER_FROM_FONT_SIZE = 15
+LONG_HEADER_SEAL_SIZE = 18
+LONG_TITLE_Y = 78
+LONG_TITLE_MAX_SIZE = 22
+LONG_TITLE_MIN_SIZE = 15
+LONG_FOOTER_TEXT_SIZE = 14
+LONG_FOOTER_PAGE_SIZE = 23
+LONG_FOOTER_MARGIN_X = 36
 
 # 水墨装饰区域
 MOUNTAIN_TOP = 552
@@ -890,13 +893,13 @@ def layout_long_pages(
     from_label: object = "宝贝",
     title: object = "",
 ) -> list[LongPageLayout]:
-    """把长信切成一页页排版结果（每页约 100–180 字 / 最多 10 行）。"""
+    """把长信切成一页页排版结果（每页约 220–280 字 / 最多 15 行）。"""
     cleaned = validate_long_text(text)
     normalize_label(from_label)
     normalize_title(title)
 
     font = get_font(LONG_BODY_FONT_SIZE, "body")
-    max_width = BODY_MAX_WIDTH * SUPERSAMPLE
+    max_width = LONG_BODY_MAX_WIDTH * SUPERSAMPLE
     paragraphs = [p.strip() for p in cleaned.split("\n") if p.strip()]
     if not paragraphs:
         paragraphs = [cleaned.strip()]
@@ -1381,7 +1384,7 @@ def _draw_long_header(
 
     if is_first_page and title:
         lines, title_font, title_size = _layout_title(
-            title, BODY_MAX_WIDTH * SUPERSAMPLE
+            title, LONG_BODY_MAX_WIDTH * SUPERSAMPLE
         )
         y = LONG_TITLE_Y * SUPERSAMPLE
         center_x = DESIGN_WIDTH * SUPERSAMPLE / 2

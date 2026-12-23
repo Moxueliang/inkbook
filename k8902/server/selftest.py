@@ -64,6 +64,9 @@ from render import (  # noqa: E402
     DESIGN_WIDTH,
     FRAME_BYTES,
     FontError,
+    LONG_BODY_BOTTOM,
+    LONG_BODY_TOP,
+    LONG_MAX_LINES,
     MAX_LONG_TEXT_CHARS,
     MAX_TEXT_CHARS,
     MAX_TITLE_CHARS,
@@ -536,14 +539,24 @@ def check_render(write_samples: bool, shell_base: Path | None) -> list[str]:
         "子童，周末快乐！今天给你写三个小故事，聊聊冬天、杂志和周末。\n\n"
         "这两天气温降下来了，爸爸在广州也觉得好冷。一想到你睡觉爱翻来覆去，就担心你没盖好被子会冻着。"
         "我刚下单给你买了一件 170 码的黑色羽绒服和几双厚袜子，希望它能陪你暖暖和和地过完这个冬天。\n\n"
+        "再教你一个防漏风小绝招：睡前先把夏天的薄被放在枕头上，折好盖住肩膀，再盖上冬天的厚被。"
+        "这样就算你在睡梦里打滚，冷风也没法从肩膀缝隙钻进被窝啦。\n\n"
         "这周老师给我看，你想订两本杂志，一共 180 块钱。爱看书是一个好习惯，我很支持。"
-        "我们没把这笔钱拿去买甜饮料，而是订了杂志，这是一个超级棒的投资。\n\n"
+        "我们没把这笔钱拿去买甜饮料，而是订了杂志，这是一个超级棒的投资。"
+        "读杂志能认识更多新字新词，还能看到你喜欢的美食和卡通人物。\n\n"
         "周末是从周三的期盼里长出来的。安静地写下当下的心情，给家人打电话、写信、寄东西，"
-        "去痛痛快快地爬山、跑步、晒太阳，再试试好玩的新工具。永远爱你的爸爸"
+        "去痛痛快快地爬山、跑步、晒太阳，再试试好玩的新工具。等下次见面的时候，"
+        "爸爸想和你一起去公园散步，一起看看树叶和天空，再一起吃一顿热乎乎的饭。\n\n"
+        "学习从来不只是为了考试。你写下的每一个字，将来都会带你去看更大的世界，"
+        "去遇见有趣的朋友，去品尝没吃过的美食。爸爸会一直陪着你，"
+        "看你用自己的方式，一点一点地认识这个世界。\n\n"
+        "子童，你最近学会了很多新的汉字，也会把心里的话慢慢写下来了。"
+        "每次看到你的字，爸爸都觉得很开心，希望你能一直保持好奇，"
+        "慢慢长大，也慢慢知道，无论什么时候，爸爸都在你身边。\n\n永远爱你的爸爸"
     )
     long_layouts = layout_long_pages(long_sample_text, "爸爸", long_title)
     long_images = render_pages(long_sample_text, "爸爸", long_title, previews=True)
-    if len(long_images) != len(long_layouts) or len(long_images) < 2:
+    if len(long_images) != len(long_layouts) or len(long_images) < 3:
         raise AssertionError(f"长信分页数量异常：{len(long_images)} / {len(long_layouts)}")
     if "".join("".join(page.lines) for page in long_images).replace(" ", "") != (
         "".join(long_sample_text.split())
@@ -554,11 +567,11 @@ def check_render(write_samples: bool, shell_base: Path | None) -> list[str]:
             raise AssertionError(f"长信页码异常：{page.page_no}/{page.page_count}")
         if len(page.frame) != FRAME_BYTES:
             raise AssertionError(f"长信第 {index} 页帧长度不是 {FRAME_BYTES}")
-        if not (1 <= page.char_count <= 180):
+        if not (1 <= page.char_count <= 280):
             raise AssertionError(f"长信第 {index} 页字数超出目标：{page.char_count}")
-        if len(page.lines) > 12:
+        if len(page.lines) > LONG_MAX_LINES:
             raise AssertionError(f"长信第 {index} 页行数过多：{len(page.lines)}")
-        if index < len(long_images) and page.char_count < 80:
+        if index < len(long_images) and page.char_count < 150:
             raise AssertionError(f"长信非末页字数过少：{page.char_count}")
         stats = validate_frame(page.frame)
         counts = stats["index_counts"]
@@ -571,15 +584,30 @@ def check_render(write_samples: bool, shell_base: Path | None) -> list[str]:
             raise AssertionError(f"长信第 {index} 页预览图尺寸不对")
         if page.image.mode != "RGB":
             raise AssertionError("长信预览图应为平滑 RGB 图")
-        body_bbox = _dark_bbox(page.image, (0, 138, DESIGN_WIDTH, 552))
-        if body_bbox is None or body_bbox[3] > 548:
+        body_bbox = _dark_bbox(
+            page.image, (0, LONG_BODY_TOP, DESIGN_WIDTH, LONG_BODY_BOTTOM + 4)
+        )
+        if body_bbox is None or body_bbox[3] > LONG_BODY_BOTTOM:
             raise AssertionError(f"长信正文越界：{body_bbox} (page {index})")
         page_bbox = _dark_bbox(page.image, (340, 655, DESIGN_WIDTH, 700))
-        if page_bbox is None or page_bbox[2] - page_bbox[0] < 18:
+        if (
+            page_bbox is None
+            or page_bbox[2] - page_bbox[0] < 18
+            or page_bbox[1] <= body_bbox[3] + 40
+        ):
             raise AssertionError(f"长信页脚页码不可见：{page_bbox} (page {index})")
-    first_title_bbox = _dark_bbox(long_images[0].image, (0, 64, DESIGN_WIDTH, 138))
+    first_title_bbox = _dark_bbox(
+        long_images[0].image, (0, 60, DESIGN_WIDTH, LONG_BODY_TOP)
+    )
     if first_title_bbox is None or first_title_bbox[2] - first_title_bbox[0] < 60:
         raise AssertionError(f"长信第一页顶部没有标题：{first_title_bbox}")
+    first_body_bbox = _dark_bbox(
+        long_images[0].image, (0, LONG_BODY_TOP, DESIGN_WIDTH, LONG_BODY_BOTTOM + 4)
+    )
+    if first_body_bbox is None or first_title_bbox[3] >= first_body_bbox[1]:
+        raise AssertionError(
+            f"长信标题与正文重叠：title={first_title_bbox}, body={first_body_bbox}"
+        )
 
     single_long_page = render_pages("简短但超过六十字的一封信，用来确认长信渲染器也能只排出一页。", "宝贝")
     if len(single_long_page) != 1 or single_long_page[0].page_count != 1:
@@ -878,7 +906,12 @@ def check_long_and_loop() -> list[str]:
                     "今天爸爸想和你聊聊写信这件事。文字是很奇妙的，"
                     "它能把心里的话留下来，也能让想念的人读到。"
                     "你可以写下今天吃到的好吃的，也可以写下你在学校遇到的朋友，"
-                    "还可以画一朵小花送给爸爸。"
+                    "还可以画一朵小花送给爸爸。\n\n"
+                    "写信的时候不用着急，想到什么就写什么，哪怕只有一句话也很好。"
+                    "爸爸收到以后会认真读，也会把你写的话好好收起来。"
+                    "等下次见面，我们可以一起读一读，再聊聊你最近新学会的字。"
+                    "周末的时候，爸爸也会去公园走走，看看树上的叶子和天上的云。"
+                    "每次看到好看的风景，都会想如果你也在身边就好了。"
                     "\n\n" + "爱你的爸爸"
                 ),
             },
@@ -895,7 +928,12 @@ def check_long_and_loop() -> list[str]:
                     "周末其实很特别，它藏在等待和期待里面。"
                     "从周三开始，我们就可以慢慢想想周末要做什么，"
                     "可以给朋友打个电话，也可以安安静静地把心情写下来。"
-                    "爸爸觉得，认真度过周末的人，也会认真度过每一天。"
+                    "爸爸觉得，认真度过周末的人，也会认真度过每一天。\n\n"
+                    "你最近有没有读到喜欢的漫画或者故事书呢？"
+                    "如果有，下次写信的时候也可以告诉爸爸，爸爸很想听你分享。"
+                    "我们还可以一起想想下一次放假要去哪里玩，一起做些什么有趣的事情。"
+                    "无论什么时候，只要你愿意说，爸爸都会认真听。"
+                    "希望这一周你也能开开心心的，每天都有新的发现。"
                     "\n\n" + "永远爱你的爸爸"
                 ),
             },
@@ -1028,6 +1066,11 @@ def check_long_and_loop() -> list[str]:
             "但是它不能打断女儿信的分页顺序，也不能让女儿信丢页。"
             "等这条普通长信的所有页面都显示并确认之后，设备应该继续看到女儿信的下一未读页。"
             "如果中途有更多普通消息，同样按 created_at、rowid 的先后顺序排队显示。\n\n"
+            "当爸爸在手机上看到一条新笔记时，也希望它能尽快出现在你的屏幕上。"
+            "所以普通消息会排在女儿信前面，但女儿信已经翻到的位置会好好记住，"
+            "等普通消息显示完，再接着从下一页继续读，不会重复，也不会漏掉。"
+            "这样无论是爸爸临时想对你说的话，还是从 OSS 收件箱同步来的笔记，"
+            "都不会被长长的系列信压在后面，你也能随时看到爸爸最新写下的内容。\n\n"
             "—— 测试落款"
         )
         resp = client.post(
@@ -1435,7 +1478,12 @@ def check_oss_inbox() -> list[str]:
                 + "写信是很奇妙的，它可以把心里的话留下来，也可以让想念的人读到。"
                 "你可以写下今天吃到的好吃的，也可以写下你在学校遇到的朋友。"
                 "爸爸会把这些信一封一封收好，等下次见面的时候慢慢讲给你听。"
-                "记得好好吃饭，记得早点睡觉，记得抬头看看天上的云。"
+                "记得好好吃饭，记得早点睡觉，记得抬头看看天上的云。\n\n"
+                "爸爸最近也在学习新的东西，遇到不懂的问题就慢慢查资料。"
+                "希望你也能把每天遇到的小问题记下来，等我们见面的时候一起想办法。"
+                "读书的时候不用急着一下子读完，可以每天读一点，把喜欢的句子记在心里。"
+                "等你写完作业，也可以给爸爸画一幅画，或者写一封信，"
+                "讲讲你今天最开心的事情，还有明天想去的地方。"
                 "\n\n永远爱你的爸爸"
             )
             MockOssHandler.objects = {
