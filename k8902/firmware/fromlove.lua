@@ -16,6 +16,12 @@
 --   优先调用 libs/a02fast_ist7601.lua 把 172800 字节原生六色帧转成 A/B 两相缓冲快刷；
 --   快刷失败（BUSY 超时/SPI 异常/帧非法等）自动回退到 epd 全刷，保证不黑屏/不花屏。
 --
+-- v0.2.3 自动轮询：OSS 直读模式在 USB 在线/保持常规模式时，每 AUTO_POLL_SECONDS
+-- （默认 300 秒，0 关闭）自动 GET manifest；只有 inbox 有 seq > last_inbox_seq
+-- 的新页时才下载、快刷并推进 cursor，无新信只取 manifest 后保持当前画面。
+-- 电池拔出后仍按原逻辑进入 PSM+（默认不在电池模式下轮询），自动轮询超时不会触发
+-- PSM+ 进入超时的重启逻辑。
+--
 -- 仅依赖固件内置 API（sys/http/json/socket/pm/fskv/gpio/hmeta/epd/mcu/io），
 -- 不依赖 excloud / libfota3 / httpplus，也不连接 EBOOK 平台。
 --
@@ -65,6 +71,15 @@ local OSS_MODE = MANIFEST_URL ~= ""
 local REQUEST_TIMEOUT_MS = tonumber(config.REQUEST_TIMEOUT_MS) or 15000
 local DOWNLOAD_TIMEOUT_MS = tonumber(config.DOWNLOAD_TIMEOUT_MS) or 30000
 local WAIT_4G_SECONDS = tonumber(config.WAIT_4G_SECONDS) or 30
+-- 自动轮询间隔（秒）：默认 300 秒；显式设 0 关闭。仅在 OSS 直读模式且 USB 在线时生效。
+local parsed_poll_seconds = tonumber(config.AUTO_POLL_SECONDS)
+if parsed_poll_seconds == nil or parsed_poll_seconds ~= parsed_poll_seconds then
+    parsed_poll_seconds = 300
+end
+if parsed_poll_seconds < 0 then parsed_poll_seconds = 0 end
+local AUTO_POLL_SECONDS = parsed_poll_seconds
+local AUTO_POLL_INTERVAL_MS = math.floor(AUTO_POLL_SECONDS * 1000)
+local AUTO_POLL_ENABLED = OSS_MODE and AUTO_POLL_INTERVAL_MS > 0
 -- 默认开启快刷；仅当 config.lua 显式设置 FAST_REFRESH = false 时关闭并改走全刷。
 local FAST_REFRESH = config.FAST_REFRESH ~= false
 local FAST_OPTIONS = {
@@ -365,7 +380,8 @@ local function fetch_manifest()
 end
 
 -- OSS 直读模式：优先未读 inbox 页（seq > last_inbox_seq），否则循环 loop 页。
-local function refresh_from_oss(remember_displayed)
+-- inbox_only=true 用于自动轮询：没有新 inbox 页时不回退 loop 页，直接返回并保持当前画面。
+local function refresh_from_oss(remember_displayed, inbox_only)
     if not config_ready() then return false end
     mobile.flymode(0, false)
     if not wait_for_4g(WAIT_4G_SECONDS) then
@@ -389,7 +405,7 @@ local function refresh_from_oss(remember_displayed)
         end
     end
 
-    if not selected then
+    if not selected and not inbox_only then
         local loop = type(manifest.loop) == "table" and manifest.loop or {}
         local count = #loop
         if count > 0 then
@@ -405,7 +421,11 @@ local function refresh_from_oss(remember_displayed)
     end
 
     if not selected then
-        log.info(TAG, "manifest has no displayable page, keep current picture")
+        if inbox_only then
+            log.info(TAG, "no new inbox message, keep current picture")
+        else
+            log.info(TAG, "manifest has no displayable page, keep current picture")
+        end
         return false
     end
 
@@ -434,9 +454,9 @@ local function refresh_from_oss(remember_displayed)
 end
 
 -- 返回 true 表示成功显示并 ack；否则保持屏幕现有画面。
-local function refresh_from_love(remember_displayed)
+local function refresh_from_love(remember_displayed, inbox_only)
     if OSS_MODE then
-        return refresh_from_oss(remember_displayed)
+        return refresh_from_oss(remember_displayed, inbox_only)
     end
     if not config_ready() then return false end
     local imei = device_id()
@@ -608,6 +628,23 @@ sys.taskInit(function()
         refresh_from_love(remember_displayed)
     end
 
+    local last_poll_tick = mcu.ticks()
+
+    local function auto_poll_remaining_ms()
+        if not AUTO_POLL_ENABLED then return nil end
+        local elapsed = math.floor(((mcu.ticks() - last_poll_tick) & 0xFFFFFFFF) * (1000 / mcu.hz()))
+        local remaining = AUTO_POLL_INTERVAL_MS - elapsed
+        if remaining < 0 then return 0 end
+        return remaining
+    end
+
+    local function auto_poll_once()
+        log.info(TAG, "auto poll check")
+        local displayed = refresh_from_love(remember_displayed, true)
+        last_poll_tick = mcu.ticks()
+        log.info(TAG, "auto poll finished", displayed and "displayed new page" or "no new page")
+    end
+
     if powerkey_wake then
         accept_short = false
         if refresh_requested then
@@ -634,6 +671,8 @@ sys.taskInit(function()
         end
     end
 
+    -- 自动轮询计时从开机/唤醒后的首次取信完成后重新开始。
+    last_poll_tick = mcu.ticks()
     while true do
         accept_short = true
         wait_for_release()
@@ -645,6 +684,8 @@ sys.taskInit(function()
             accept_short = false
             refresh_requested = false
             refresh_and_remember()
+            -- 手动侧键刷新完成后重新从 0 计下次自动轮询。
+            last_poll_tick = mcu.ticks()
         else
             local sleep_requested = not usb_connected()
                 and wake_timer_active and remaining > PSM_ENTRY_TIMEOUT_MS
@@ -658,16 +699,38 @@ sys.taskInit(function()
                     mobile.flymode(0, false)
                 end
             end
-            -- USB 在线时也按剩余时间唤醒业务任务。临近到期时在常规模式下完成喂狗。
-            local timeout = sleep_requested and PSM_ENTRY_TIMEOUT_MS or remaining
-            if not sys.waitUntil(POWER_EVENT, timeout) and sleep_requested then
-                log.warn(TAG, "PSM+ entry timeout, reboot")
-                rtos.reboot()
-                return
+            -- 自动轮询仅在保持常规模式（USB 在线且不进入 PSM+）时进行。
+            local poll_remaining = nil
+            if AUTO_POLL_ENABLED and not sleep_requested and usb_connected() then
+                poll_remaining = auto_poll_remaining_ms()
             end
-            if sleep_requested then
-                pm.power(pm.WORK_MODE, 0)
-                if usb_connected() then mobile.flymode(0, false) end
+            if poll_remaining and poll_remaining <= 0 then
+                auto_poll_once()
+            else
+                -- USB 在线时也按剩余时间唤醒业务任务。临近到期时在常规模式下完成喂狗。
+                local timeout = sleep_requested and PSM_ENTRY_TIMEOUT_MS or remaining
+                local timeout_kind = sleep_requested and "psm_entry" or "maintenance"
+                if poll_remaining and poll_remaining < timeout then
+                    timeout = poll_remaining
+                    timeout_kind = "auto_poll"
+                end
+                local woke = sys.waitUntil(POWER_EVENT, timeout)
+                if not woke then
+                    if timeout_kind == "psm_entry" then
+                        log.warn(TAG, "PSM+ entry timeout, reboot")
+                        rtos.reboot()
+                        return
+                    elseif timeout_kind == "auto_poll" then
+                        log.info(TAG, "auto poll due")
+                        auto_poll_once()
+                    else
+                        log.info(TAG, "maintenance due")
+                    end
+                end
+                if sleep_requested then
+                    pm.power(pm.WORK_MODE, 0)
+                    if usb_connected() then mobile.flymode(0, false) end
+                end
             end
         end
     end

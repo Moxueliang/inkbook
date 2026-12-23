@@ -2657,6 +2657,8 @@ def check_firmware_fast_refresh() -> list[str]:
     config_example = (firmware_dir / "config.lua.example").read_text(encoding="utf-8")
     if "FAST_REFRESH = true" not in config_example:
         raise AssertionError("config.lua.example 默认应开启 FAST_REFRESH = true")
+    if "AUTO_POLL_SECONDS = 300" not in config_example:
+        raise AssertionError("config.lua.example 默认应设置 AUTO_POLL_SECONDS = 300")
     luac = shutil.which("luac5.3") or shutil.which("luac")
     if luac:
         for rel in (
@@ -2702,11 +2704,37 @@ def check_firmware_fast_refresh() -> list[str]:
                 f"固件 Lua 模拟失败 {scenario}：\n"
                 f"stdout={result.stdout}\nstderr={result.stderr}"
             )
+    auto_poll_script = SERVER_DIR / "test_auto_poll.lua"
+    auto_poll_scenarios = [
+        "auto_new",
+        "auto_no_new",
+        "auto_disabled",
+        "manual_reset",
+        "psm_reboot",
+        "maintenance_due",
+    ]
+    for scenario in auto_poll_scenarios:
+        try:
+            result = subprocess.run(
+                [lua, str(auto_poll_script), str(firmware_dir), scenario],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise AssertionError(f"固件自动轮询 Lua 模拟超时：{scenario}") from exc
+        if result.returncode != 0 or f"ok {scenario}" not in result.stdout:
+            raise AssertionError(
+                f"固件自动轮询 Lua 模拟失败 {scenario}：\n"
+                f"stdout={result.stdout}\nstderr={result.stderr}"
+            )
     notes.append(
         "固件 Lua 模拟：A02 Fast v3 转换（36 种合法原生字节/172800 字节帧/非法帧/方向开关）、"
         "Luatools/luatos-cli .luac 优先与 .lua 回退加载、"
         "清底+A/B 双相刷新时序与 SPI 相位数据、快刷异常自动回退 epd 全刷、"
-        "FAST_REFRESH 默认开启/false 关闭开关与旧服务端模式全部通过"
+        "FAST_REFRESH 默认开启/false 关闭开关、旧服务端模式，"
+        "以及自动轮询到点取新信/无新信只取 manifest/0 关闭/手动侧键重置计时/"
+        "自动轮询超时不误重启/电池 PSM+ 与 24 小时维护全部通过"
     )
     return notes
 

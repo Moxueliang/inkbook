@@ -3,8 +3,10 @@
 -- A02 Fast v3 快刷已在真机验证（约 6.8 秒，观感正常，默认开启）；其余流程与校准请先阅读 k8902/README.md。
 -- v0.2.2：OSS 直读模式默认启用 A02 Fast v3 双相快刷（真机实测约 6.8 秒，config.FAST_REFRESH=false 可回退全刷）；
 --          保留 Luatools/luatos-cli 编译为 .luac 时驱动加载（loadfile 优先 /luadb/libs/*.luac）。
+-- v0.2.3：OSS 直读模式插电/醒着时每 AUTO_POLL_SECONDS（默认 300 秒，0 关闭）自动查新信并快刷；
+--          无新信只取 manifest，拔 USB 后仍进入 PSM+，自动轮询超时不误触发重启。
 PROJECT = "LettersFromLove"
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 
 sys = require("sys")
 

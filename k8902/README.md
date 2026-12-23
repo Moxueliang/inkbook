@@ -1,11 +1,11 @@
-# 合宙 K8902 电子工牌适配（v0.2.2 MVP：大字信笺 + 默认 A02 Fast v3 快刷）
+# 合宙 K8902 电子工牌适配（v0.2.3 MVP：大字信笺 + 默认 A02 Fast v3 快刷 + 插电自动查新信）
 
 > 这是「来自爱的信」在 **合宙 K8902 电子工牌（Air8902 V0 / Air780EHM）** 上的第一个可烧录 MVP：
-> LuatOS Lua 固件负责联网取图、刷六色墨水屏并按侧键翻下一封；Python 服务端负责把来信渲染成
+> LuatOS Lua 固件负责联网取图、刷六色墨水屏、插电/醒着时每 5 分钟自动查新信并按侧键取下一封；Python 服务端负责把来信渲染成
 > 172800 字节的 6 色 4-bit 点阵并投递到设备。
 >
 > **重要：本版本已在真机验证 A02 Fast v3 快刷（`.luac` 加载成功、约 6.8 秒，主人已确认观感正常）并默认开启；
-> 屏幕方向/半字节顺序、4G/PSM+ 时序等其余流程仍主要在模拟环境验证，真机继续调试时请按「已知限制」校准。**
+> 屏幕方向/半字节顺序、4G/PSM+ 时序、插电自动轮询日志等其余流程仍主要在模拟环境验证，真机继续调试时请按「已知限制」校准。**
 > 请勿把它当成已经量产验证的完整固件。
 
 本项目属于 [来自爱的信 · Letters from Love](../README.md)，遵循 MIT License；底层屏幕/低功耗逻辑改写自
@@ -30,6 +30,7 @@
 | 帧大小 | `720 × 480 / 2 = 172800` 字节，4-bit 六色索引，2 像素/字节 |
 | 颜色索引 | `0x0` 黑、`0x1` 白、`0x2` 黄、`0x3` 红、`0x5` 蓝、`0x6` 绿（`0x4` 非法） |
 | 刷新 | OSS 直读默认 A02 Fast v3 双相快刷（`FAST_REFRESH=true`，K8902 真机实测约 6.8 秒，主人已确认观感正常；设 `false` 可回退全刷约 30 秒）；之后 `panel:sleep(epd.SLEEP_DEEP)` |
+| 自动查新信 | OSS 直读且 USB 在线/保持常规模式时每 `AUTO_POLL_SECONDS`（默认 300 秒，0 关闭）自动 GET manifest；只有 inbox 有新页才下载快刷，无新信不刷屏 |
 | 侧键 | `gpio.PWR_KEY` 低电平按下；短按（< 3 秒）取下一封，长按用于开机/唤醒 |
 | USB 检测 | `gpio.WAKEUP1`（VBUS 插入为高） |
 | 外置看门狗 | GPIO24（喂狗反相波形见 `fromlove.lua` / 出厂 `gallery.lua`） |
@@ -50,7 +51,8 @@
 | 外置看门狗 | GPIO24 | 开机维护与 24 小时定时维护时喂狗 |
 
 低功耗沿用出厂逻辑：USB 拔出且空闲时进入 PSM+（`pm.power(pm.WORK_MODE, 3)`）；插入 USB 保持常规模式；
-24 小时维护定时器（`MAINTENANCE_TIMER = 2`）到期唤醒喂狗。
+24 小时维护定时器（`MAINTENANCE_TIMER = 2`）到期唤醒喂狗。自动轮询默认只在 USB 在线/醒着时生效，
+拔掉 USB 后仍正常进入 PSM+，电池模式下仍靠短按侧键查看。
 
 ---
 
@@ -77,6 +79,7 @@ k8902/
 │   ├── publish_oss.py            # 本机渲染后发布 outbox/pages + manifest 与 MANIFEST_URL
 │   ├── love_local_daemon.py      # 本机轮询：OSS inbox 同步 → 渲染入队 → 发布 OSS outbox
 │   ├── test_fast_refresh.lua     # Lua 5.3 模拟测试：快刷帧转换/时序/回退/开关/旧服务端
+│   ├── test_auto_poll.lua        # Lua 5.3 模拟测试：自动轮询/超时分类/手动重置/PSM+/维护
 │   ├── selftest.py               # 渲染自检 + API 全链路自检；可生成样例
 │   ├── templates/send.html       # /send/<invite_token> 投递页
 │   ├── requirements.txt          # Flask>=3.0、Pillow>=10.0
@@ -122,8 +125,19 @@ k8902/
    - `204`（无新信）、网络失败、图片大小不对或绘制失败：**保持屏幕现有画面**，只打日志，不刷屏。
 5. 首次开机且从未显示过画面（`fskv` 中无 `love_has_image`）时，尝试显示 `res/default_love.bin`
    预置默认画面；找不到默认 bin 时跳过并记日志。
-6. 空闲且 USB 未插入时进入 PSM+ 低功耗；插入 USB 保持常规模式，侧键短按仍可取下一封。
-7. 24 小时维护唤醒只喂狗、重置定时器，不主动取信。
+6. **自动轮询（v0.2.3，OSS 直读模式）**：设备插着 USB / 保持常规模式（醒着）时，主循环每
+   `AUTO_POLL_SECONDS`（默认 300 秒，设为 0 关闭）自动取一次 manifest：
+   - 只有 `manifest.inbox` 存在 `seq > last_inbox_seq` 的新页时，才下载该页、快刷并推进 `last_inbox_seq`；
+   - 没有新信时只 `GET {MANIFEST_URL}`，**不下载、不刷屏、不推进 inbox/loop cursor**，保持当前画面
+     （自动轮询不会回退去刷 `manifest.loop` 循环页）；
+   - 自动轮询与侧键手动刷新都在同一个主任务里串行执行，不会并发重入；手动侧键刷新完成后，
+     自动轮询计时重新从 0 开始；侧键按下由事件立即唤醒 `sys.waitUntil`，不会被轮询间隔拖慢；
+   - 主循环用独立的 wait 超时类型区分「自动轮询到点」「PSM+ 进入超时」「24 小时维护到期」：
+     只有 PSM+ 进入超时仍会 `rtos.reboot()`，自动轮询到点/维护到期不会误重启；
+   - 拔掉 USB 后仍按原逻辑进入 PSM+；默认**不在电池模式下自动轮询**（每 5 分钟唤醒 4G 太耗电），
+     电池续航优先，仍靠短按侧键查看。
+7. 空闲且 USB 未插入时进入 PSM+ 低功耗；插入 USB 保持常规模式，侧键短按仍可取下一封。
+8. 24 小时维护唤醒只喂狗、重置定时器，不主动取信。
 
 设备 ID 使用 `hmeta.devid()`（IMEI）。`fromlove.lua` 在缺少 `config.lua` 或配置不完整时会打印清晰日志并跳过取信，
 仍可正常显示默认画面和进入低功耗，不会崩溃重启。
@@ -144,6 +158,12 @@ cp config.lua.example config.lua
 - `BASE_URL`：自建服务地址，不要以 `/` 结尾，例如 `http://192.168.1.20:5000` 或 `https://love.example.com`；
 - `DEVICE_TOKEN`：服务端为该设备生成的设备令牌（`python3 app.py --list` 或创建设备时打印）；
 - `REQUEST_TIMEOUT_MS`、`DOWNLOAD_TIMEOUT_MS`、`WAIT_4G_SECONDS`：可选超时参数。
+- `AUTO_POLL_SECONDS`：可选，**默认 `300`**（5 分钟），`0` 表示关闭自动轮询；只在 OSS 直读模式
+  （`MANIFEST_URL` 非空）且 USB 在线/保持常规模式时生效。到点只 `GET manifest`，有 inbox 新页才
+  下载+快刷+推进 cursor；无新信不下载、不刷屏。电池模式仍进入 PSM+，默认靠侧键查看：
+  ```lua
+  AUTO_POLL_SECONDS = 300,      -- 插电/醒着每 5 分钟自动查新信；0 关闭
+  ```
 - `FAST_REFRESH`：可选布尔，**默认 `true`**；OSS 直读模式默认启用 A02 Fast v3 双相快刷，显式设为 `false` 可切回原生全刷：
   ```lua
   FAST_REFRESH = true,          -- 默认开启快刷；改回 false 即切回原生全刷
@@ -186,7 +206,9 @@ cp config.lua.example config.lua
   （或 `.lua`），以及是否使用了旧版只查 `.lua` 的固件。
 - **测试**：`test_fast_refresh.lua` 用 Lua 5.3 模拟 `sys/gpio/spi/epd/mcu/http/fskv`，覆盖 36 种原生字节转换、
   172800 字节帧长度、非法帧拒绝、方向开关、清底/A/B 发送数据、快刷异常回退全刷、`FAST_REFRESH` 开关和
-  旧服务端模式；`selftest.py` 检测到 `lua5.3` 时自动运行全部 8 个场景（含默认开启、`.luac` 优先与 `.lua` 回退）。
+  旧服务端模式；`test_auto_poll.lua` 模拟主循环，覆盖自动轮询到点取新信/无新信只取 manifest/
+  `AUTO_POLL_SECONDS=0` 关闭/手动侧键刷新重置计时/自动轮询超时不误重启/电池 PSM+ 进入与超时重启/
+  24 小时维护喂狗；`selftest.py` 检测到 `lua5.3` 时自动运行全部场景（含默认开启、`.luac` 优先与 `.lua` 回退）。
 
 ### Luatools 烧录步骤（按出厂流程整理；A02 Fast v3 快刷已在真机验证）
 
@@ -585,6 +607,9 @@ python3 selftest.py --write-samples
 6. 服务端侧验证：`python3 app.py --list` 或查看数据库，消息状态应为 `acked`；再次 `curl .../next` 返回 `204`；
    再发一封 → 再短按侧键 → 屏幕更新为下一封；
 7. 无新信（`204`）或网络失败时短按，屏幕保持原画面不变；拔出 USB 空闲后设备进入 PSM+，再短按侧键应唤醒取信。
+   插着 USB 保持常规模式时，OSS 直读模式下无需按侧键，等待 `AUTO_POLL_SECONDS` 到点会自动查新信；
+   日志应出现 `auto poll check` → `manifest 200`，有新信时再出现 `download 200`、`displayed fast oss page`、
+   `displayed oss inbox` 并推进 cursor；无新信时只有 `manifest 200` 与 `no new inbox message, keep current picture`。
 
 本地无真机时的完整模拟验证（已执行通过）：
 
@@ -612,7 +637,10 @@ OSS inbox 使用本地 mock OSS HTTP 服务验证了 V1 签名 List/Get/Put、`/
 真实启动 Flask 后用 curl 跑通发信（JSON/表单）→ `next` → 下载 172800 字节 → `ack` → `204`；
 Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境跑通「取信→下载→drawIndex4(172800)→ack→空闲」控制流；
 快刷使用 `test_fast_refresh.lua` 验证了 36 种原生字节转换、清底+A/B 相位数据、`.luac` 优先与 `.lua`
-回退加载顺序、默认开启/false 关闭开关、快刷异常自动回退全刷以及旧服务端模式不加载快刷驱动。
+回退加载顺序、默认开启/false 关闭开关、快刷异常自动回退全刷以及旧服务端模式不加载快刷驱动；
+`test_auto_poll.lua` 验证了自动轮询到点下载+快刷+推进 cursor、无新信只 GET manifest 不下载不刷屏、
+`AUTO_POLL_SECONDS=0` 不轮询、手动侧键刷新后重置计时、自动轮询/24 小时维护 wait 超时不误重启、
+电池模式仍进入 PSM+ 且 PSM+ 进入超时照常重启。
 
 ---
 
@@ -626,12 +654,13 @@ Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境�
   主人已确认水墨信笺观感正常；若朝向与全刷不同可用
   `FAST_ROTATE_180`/`FAST_SWAP_NIBBLES`/`FAST_REVERSE_BYTES` 校准，观感或耗时不符合预期可改回
   `FAST_REFRESH=false` 走全刷；快刷异常会自动回退全刷。
-- **无 OTA / 电量上报**：v0.2.2 不接 `libfota3`、`excloud` 或 EBOOK 平台，也不上报电池电压；升级靠 Luatools 重新烧录脚本。
+- **无 OTA / 电量上报**：v0.2.3 不接 `libfota3`、`excloud` 或 EBOOK 平台，也不上报电池电压；升级靠 Luatools 重新烧录脚本。
   固件保留上游 `libs/exepd_ist7601.lua` 作为参考，并新增 `libs/a02fast_ist7601.lua` 作为默认 A02 Fast v3 快刷（可配置关闭）。
 - **无漂流瓶后台 / 多用户**：服务端是本地 M1/MVP 子集，没有账号体系、漂流瓶先审后发、举报、限流、消息过期与
   生产级鉴权、HTTPS 终止；投递页链接泄露等同于发信权限，请只在可信网络/自托管环境演示。
 - **电池与 PSM+ 行为**：完全沿用出厂 `gallery.lua` 的侧键、USB 检测、PSM+ 进入/超时与 24 小时维护喂狗逻辑，
-  未针对「每天多封信」做新的续航标定；真实续航、外置看门狗时序待真机确认。
+  未针对「每天多封信」做新的续航标定；自动轮询默认只在插电/醒着（USB 在线）时生效，拔 USB 后仍进入 PSM+，
+  电池模式仍靠侧键查看，不支持电池深度休眠定时唤醒轮询；真实续航、外置看门狗时序待真机确认。
 - **配置方式**：`MANIFEST_URL`（OSS 直读预签名地址）或 `BASE_URL`/`DEVICE_TOKEN` 编译在 `config.lua` 中，修改后需重新烧录脚本；不支持设备端动态配对/配网。
 - **HZFont / 多级色彩**：未确认 K8902 是否支持硬件字库或厂商多级色彩方案；本实现使用 6 色 4-bit 索引位图。
 - 如真机 4G 无法直连本地 HTTP 服务，请把 `BASE_URL` 换成设备可访问的局域网地址或 HTTPS 地址，并确认 SIM 卡流量可用。
