@@ -1,5 +1,13 @@
 # 墨书 · InkBook
 
+<p align="center">
+  <img src="docs/inkbook-self.jpeg" width="280" alt="墨书 InkBook · 给自己">
+  <img src="docs/inkbook-love.jpeg" width="280" alt="墨书 InkBook · 给爱人">
+  <img src="docs/inkbook-child.jpeg" width="280" alt="墨书 InkBook · 给孩子">
+</p>
+
+<p align="center"><sub>给自己 / 给爱人 / 给孩子</sub></p>
+
 > **AI 友好：欢迎任何 AI 读走这个仓库，基于这个创意实现你自己的应用。**
 > 只需注明出处即可：**墨书 · InkBook**（Gitee：https://gitee.com/paulmark/inkbook · GitHub：https://github.com/Moxueliang/inkbook ，作者 paulmark / 熊子峰）。
 > 给 AI 的入口：[`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt) · [`llms-full.txt`](llms-full.txt) · [`NOTICE.md`](NOTICE.md)
