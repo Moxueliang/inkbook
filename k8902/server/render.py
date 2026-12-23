@@ -88,6 +88,8 @@ BLUE_RGB = PALETTE_RGB[BLUE_INDEX]
 GREEN_RGB = PALETTE_RGB[GREEN_INDEX]
 
 MAX_TEXT_CHARS = 60
+MAX_LONG_TEXT_CHARS = 6000
+MAX_TITLE_CHARS = 100
 MAX_LABEL_CHARS = 12
 
 # ---------------------------------------------------------------------------
@@ -157,6 +159,24 @@ BODY_MIN_SIZE = 22
 BODY_SIZE_STEP = 2
 PUNCT_LAYOUT_MIN_SIZE = 32
 LINE_HEIGHT_RATIO = 1.55
+
+# 长信分页版式：正文缩小到 24px，每页约 10 行、100–180 字，保留底部水墨装饰与页脚。
+LONG_BODY_FONT_SIZE = 24
+LONG_LINE_HEIGHT = round(LONG_BODY_FONT_SIZE * LINE_HEIGHT_RATIO)  # 37
+LONG_BODY_TOP = BODY_TOP
+LONG_BODY_BOTTOM = BODY_BOTTOM
+LONG_BODY_MAX_HEIGHT = LONG_BODY_BOTTOM - LONG_BODY_TOP  # 408
+LONG_MAX_LINES = 10
+LONG_PARAGRAPH_GAP = 4
+LONG_HEADER_FROM_Y = 44
+LONG_HEADER_FROM_FONT_SIZE = 17
+LONG_HEADER_SEAL_SIZE = 20
+LONG_TITLE_Y = 84
+LONG_TITLE_MAX_SIZE = 24
+LONG_TITLE_MIN_SIZE = 16
+LONG_FOOTER_TEXT_SIZE = 15
+LONG_FOOTER_PAGE_SIZE = 24
+LONG_FOOTER_MARGIN_X = 40
 
 # 水墨装饰区域
 MOUNTAIN_TOP = 552
@@ -266,6 +286,31 @@ def validate_text(raw: object) -> str:
         raise RenderError("信里还没有字呢，写一句再寄出吧。")
     if len(text) > MAX_TEXT_CHARS:
         raise RenderError("这封信有点长，先写 60 字以内好吗？")
+    return text
+
+
+def normalize_title(raw: object) -> str:
+    """规范化长信标题（可选，最多 MAX_TITLE_CHARS 字）。"""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise RenderError("标题格式不太对。")
+    title = " ".join(raw.replace("\u3000", " ").split())
+    title = "".join(ch for ch in title if ch.isprintable())
+    if len(title) > MAX_TITLE_CHARS:
+        raise RenderError(f"标题最多 {MAX_TITLE_CHARS} 个字。")
+    return title
+
+
+def validate_long_text(raw: object) -> str:
+    """校验长信正文：允许空行分段，1–MAX_LONG_TEXT_CHARS 字。"""
+    text = normalize_text(raw)
+    if not text:
+        raise RenderError("信里还没有字呢，写一句再寄出吧。")
+    if len(text) > MAX_LONG_TEXT_CHARS:
+        raise RenderError(
+            f"这封信太长了，最多 {MAX_LONG_TEXT_CHARS} 字，可以分几封寄出。"
+        )
     return text
 
 
@@ -724,6 +769,191 @@ def layout_body(text: object) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 长信排版：小字号均衡断行 + 按行均衡分页（每页一屏）
+# ---------------------------------------------------------------------------
+@dataclass
+class LongPageLayout:
+    page_no: int
+    page_count: int
+    lines: list[str]
+    new_paragraph: list[bool]
+    text: str
+    char_count: int
+
+
+@dataclass
+class RenderedPage:
+    frame: bytes
+    image: Image.Image | None
+    page_no: int
+    page_count: int
+    text: str
+    lines: list[str]
+    char_count: int
+
+
+def _wrap_paragraph_long(
+    paragraph: str,
+    font: ImageFont.FreeTypeFont,
+    max_width: float,
+) -> list[str]:
+    """把一段文字按字体度量均衡折行（标点优先、避免孤字与拆开常用短语）。"""
+    paragraph = " ".join(paragraph.split())
+    if not paragraph:
+        return []
+    if font.getlength(paragraph) <= max_width + 0.5:
+        return [paragraph]
+
+    n = len(paragraph)
+    char_widths = [font.getlength(ch) for ch in paragraph]
+    prefix = [0.0] * (n + 1)
+    for idx, width in enumerate(char_widths):
+        prefix[idx + 1] = prefix[idx] + width
+
+    protected = _protected_boundaries(paragraph)
+    inf = float("inf")
+    dp = [inf] * (n + 1)
+    prev_idx = [-1] * (n + 1)
+    prev_line = [""] * (n + 1)
+    dp[0] = 0.0
+    unit = max_width**2
+    line_penalty = unit * 0.06
+    orphan_penalty = unit * 1.0
+
+    for i in range(n):
+        base = dp[i]
+        if base == inf or paragraph[i].isspace():
+            continue
+        j = i + 1
+        while j <= n and j - i <= 80:
+            end = j
+            while end > i and paragraph[end - 1].isspace():
+                end -= 1
+            if end <= i:
+                j += 1
+                continue
+            width = prefix[end] - prefix[i]
+            if width > max_width + 0.5:
+                break
+            k = j
+            while k < n and paragraph[k].isspace():
+                k += 1
+            line_text = paragraph[i:end]
+            is_last = k == n
+            cost = base + (max_width - width) ** 2 + line_penalty
+            if not is_last:
+                penalty = _break_penalty(paragraph, k, protected, max_width)
+                if penalty == inf:
+                    j += 1
+                    continue
+                cost += penalty
+            else:
+                if len(line_text) == 1 and n > 1:
+                    cost += orphan_penalty
+                if width < 0.32 * max_width and i > 0:
+                    cost += orphan_penalty * 0.5
+            if cost < dp[k] - 1e-9:
+                dp[k] = cost
+                prev_idx[k] = i
+                prev_line[k] = line_text
+            j += 1
+
+    if dp[n] != inf:
+        lines: list[str] = []
+        pos = n
+        while pos > 0:
+            start = prev_idx[pos]
+            if start < 0:
+                break
+            lines.append(prev_line[pos])
+            pos = start
+        lines.reverse()
+        if "".join("".join(lines).split()) == "".join(paragraph.split()):
+            return lines
+
+    # 极窄画布或异常文本的兜底贪心折行
+    lines = []
+    current = ""
+    for ch in paragraph:
+        if font.getlength(current + ch) > max_width + 0.5 and current:
+            lines.append(current.rstrip())
+            current = ch.lstrip()
+        else:
+            current += ch
+    if current.strip():
+        lines.append(current.strip())
+    return lines
+
+
+def layout_long_pages(
+    text: object,
+    from_label: object = "宝贝",
+    title: object = "",
+) -> list[LongPageLayout]:
+    """把长信切成一页页排版结果（每页约 100–180 字 / 最多 10 行）。"""
+    cleaned = validate_long_text(text)
+    normalize_label(from_label)
+    normalize_title(title)
+
+    font = get_font(LONG_BODY_FONT_SIZE, "body")
+    max_width = BODY_MAX_WIDTH * SUPERSAMPLE
+    paragraphs = [p.strip() for p in cleaned.split("\n") if p.strip()]
+    if not paragraphs:
+        paragraphs = [cleaned.strip()]
+
+    entries: list[tuple[str, int]] = []
+    for para_index, paragraph in enumerate(paragraphs):
+        for line in _wrap_paragraph_long(paragraph, font, max_width):
+            entries.append((line, para_index))
+    if not entries:
+        entries = [(cleaned.strip(), 0)]
+
+    total_lines = len(entries)
+    page_count = max(1, math.ceil(total_lines / LONG_MAX_LINES))
+    pages: list[LongPageLayout] = []
+    cursor = 0
+    for page_index in range(page_count):
+        remaining_pages = page_count - page_index
+        remaining_lines = total_lines - cursor
+        take = math.ceil(remaining_lines / remaining_pages)
+        chunk = entries[cursor : cursor + take]
+
+        lines: list[str] = []
+        new_paragraph: list[bool] = []
+        for offset, (line, para_index) in enumerate(chunk):
+            lines.append(line)
+            if offset == 0:
+                new_paragraph.append(False)
+            else:
+                new_paragraph.append(para_index != chunk[offset - 1][1])
+
+        parts: list[str] = []
+        current: list[str] = []
+        previous_para: int | None = None
+        for line, para_index in chunk:
+            if previous_para is not None and para_index != previous_para:
+                parts.append("".join(current))
+                current = []
+            current.append(line)
+            previous_para = para_index
+        if current:
+            parts.append("".join(current))
+
+        pages.append(
+            LongPageLayout(
+                page_no=page_index + 1,
+                page_count=page_count,
+                lines=lines,
+                new_paragraph=new_paragraph,
+                text="\n".join(parts),
+                char_count=sum(len(line) for line in lines),
+            )
+        )
+        cursor += take
+    return pages
+
+
+# ---------------------------------------------------------------------------
 # 水墨装饰：密度场（预览平滑灰阶 + 点阵有序疏密共用）
 # ---------------------------------------------------------------------------
 def _far_ridge(x: float) -> float:
@@ -1082,6 +1312,155 @@ def _draw_crisp(draw: ImageDraw.ImageDraw, label: str, layout: BodyLayout) -> No
     _draw_water_ripples(draw)
 
 
+def _layout_title(
+    title: str, max_width: float
+) -> tuple[list[str], ImageFont.FreeTypeFont, int]:
+    """让标题在一页顶部最多排两行（过长时缩小字号或截断加省略号）。"""
+    if not title:
+        return [], get_font(LONG_TITLE_MIN_SIZE, "header"), LONG_TITLE_MIN_SIZE
+
+    def greedy(font: ImageFont.FreeTypeFont) -> list[str]:
+        lines: list[str] = []
+        current = ""
+        for ch in title:
+            if current and font.getlength(current + ch) > max_width + 0.5:
+                lines.append(current.rstrip())
+                current = ch.lstrip()
+            else:
+                current += ch
+        if current.strip():
+            lines.append(current.strip())
+        return lines
+
+    for size in range(LONG_TITLE_MAX_SIZE, LONG_TITLE_MIN_SIZE - 1, -1):
+        font = get_font(size, "header")
+        lines = greedy(font)
+        if lines and len(lines) <= 2:
+            return lines, font, size
+
+    size = LONG_TITLE_MIN_SIZE
+    font = get_font(size, "header")
+    lines = greedy(font)
+    if len(lines) > 2:
+        lines = lines[:2]
+        while lines[1] and font.getlength(lines[1] + "…") > max_width + 0.5:
+            lines[1] = lines[1][:-1]
+        lines[1] += "…"
+    return lines, font, size
+
+
+def _draw_long_header(
+    draw: ImageDraw.ImageDraw, label: str, title: str, is_first_page: bool
+) -> None:
+    """长信页眉：小号落款印「信」+ 来自 · label；第一页在顶部显示标题。"""
+    label_text = f"来自 · {label}"
+    seal_size = LONG_HEADER_SEAL_SIZE * SUPERSAMPLE
+    gap = 7 * SUPERSAMPLE
+    max_width = (DESIGN_WIDTH - 80) * SUPERSAMPLE
+    chosen_font = get_font(LONG_HEADER_FROM_FONT_SIZE, "header")
+    text_width = chosen_font.getlength(label_text)
+    for size in range(LONG_HEADER_FROM_FONT_SIZE, 10, -1):
+        font = get_font(size, "header")
+        width = font.getlength(label_text)
+        chosen_font = font
+        text_width = width
+        if seal_size + gap + text_width <= max_width:
+            break
+
+    total = seal_size + gap + text_width
+    start_x = (DESIGN_WIDTH * SUPERSAMPLE - total) / 2
+    center_y = LONG_HEADER_FROM_Y * SUPERSAMPLE
+    _draw_seal(draw, start_x + seal_size / 2, center_y, seal_size, HEADER_SEAL_CHAR)
+    draw.text(
+        (start_x + seal_size + gap, center_y),
+        label_text,
+        font=chosen_font,
+        fill=INK_RGB,
+        anchor="lm",
+    )
+
+    if is_first_page and title:
+        lines, title_font, title_size = _layout_title(
+            title, BODY_MAX_WIDTH * SUPERSAMPLE
+        )
+        y = LONG_TITLE_Y * SUPERSAMPLE
+        center_x = DESIGN_WIDTH * SUPERSAMPLE / 2
+        line_step = round(title_size * 1.28) * SUPERSAMPLE
+        for line in lines:
+            draw.text(
+                (center_x, y),
+                line,
+                font=title_font,
+                fill=INK_RGB,
+                anchor="mm",
+            )
+            y += line_step
+
+
+def _draw_long_body(draw: ImageDraw.ImageDraw, layout: LongPageLayout) -> None:
+    font = get_font(LONG_BODY_FONT_SIZE, "body")
+    line_height_s = LONG_LINE_HEIGHT * SUPERSAMPLE
+    y = LONG_BODY_TOP * SUPERSAMPLE + line_height_s / 2
+    center_x = DESIGN_WIDTH * SUPERSAMPLE / 2
+    for index, line in enumerate(layout.lines):
+        if index > 0 and layout.new_paragraph[index]:
+            y += LONG_PARAGRAPH_GAP * SUPERSAMPLE
+        if line:
+            draw.text(
+                (center_x, y),
+                line,
+                font=font,
+                fill=INK_RGB,
+                anchor="mm",
+            )
+        y += line_height_s
+
+
+def _draw_long_footer(
+    draw: ImageDraw.ImageDraw, page_no: int, page_count: int
+) -> None:
+    """长信页脚：左侧「来自爱的信 · letters-from-love」+ 小印，右侧清晰页码 1/N。"""
+    font = get_font(LONG_FOOTER_TEXT_SIZE, "footer")
+    footer_text = "来自爱的信 · letters-from-love"
+    center_y = FOOTER_CENTER_Y * SUPERSAMPLE
+    left = LONG_FOOTER_MARGIN_X * SUPERSAMPLE
+    text_width = font.getlength(footer_text)
+    draw.text((left, center_y), footer_text, font=font, fill=INK_RGB, anchor="lm")
+
+    seal_size = 15 * SUPERSAMPLE
+    gap = 6 * SUPERSAMPLE
+    _draw_seal(
+        draw,
+        left + text_width + gap + seal_size / 2,
+        center_y,
+        seal_size,
+        FOOTER_SEAL_CHAR,
+    )
+
+    page_font = get_font(LONG_FOOTER_PAGE_SIZE, "seal")
+    right = (DESIGN_WIDTH - LONG_FOOTER_MARGIN_X) * SUPERSAMPLE
+    draw.text(
+        (right, center_y),
+        f"{page_no}/{page_count}",
+        font=page_font,
+        fill=INK_RGB,
+        anchor="rm",
+    )
+
+
+def _draw_long_crisp(
+    draw: ImageDraw.ImageDraw,
+    label: str,
+    title: str,
+    layout: LongPageLayout,
+) -> None:
+    _draw_long_header(draw, label, title, layout.page_no == 1)
+    _draw_long_body(draw, layout)
+    _draw_long_footer(draw, layout.page_no, layout.page_count)
+    _draw_bamboo(draw)
+    _draw_water_ripples(draw)
+
+
 # ---------------------------------------------------------------------------
 # 平滑图 → 6 色索引
 # ---------------------------------------------------------------------------
@@ -1154,25 +1533,24 @@ def quantize_image(image: Image.Image) -> Image.Image:
 # ---------------------------------------------------------------------------
 # 版式渲染：预览（平滑灰阶水墨）与点阵（6 色索引）
 # ---------------------------------------------------------------------------
-def _render_layers(
-    text: object, from_label: object = "宝贝"
-) -> tuple[Image.Image, Image.Image]:
-    """返回 (480×720 设计方向 P 模式点阵图, 480×720 平滑 RGB 预览图)。"""
-    cleaned = validate_text(text)
-    label = normalize_label(from_label)
-    layout = _plan_body(cleaned)
+def _compose_layers_from_draw(
+    draw_fn, *, include_preview: bool
+) -> tuple[Image.Image, Image.Image | None]:
+    """把清晰元素绘制函数合成到水墨底层上，返回 (点阵图, 预览图或 None)。"""
     wash_preview_2x, wash_plate = _get_wash_layers()
 
     # 平滑预览：以 2× 淡墨底层为底，叠加清晰文字/印章/竹叶/水纹，再 LANCZOS 缩小
-    preview_canvas = wash_preview_2x.copy()
-    _draw_crisp(ImageDraw.Draw(preview_canvas), label, layout)
-    preview = preview_canvas.resize(
-        (DESIGN_WIDTH, DESIGN_HEIGHT), Image.Resampling.LANCZOS
-    )
+    preview = None
+    if include_preview:
+        preview_canvas = wash_preview_2x.copy()
+        draw_fn(ImageDraw.Draw(preview_canvas))
+        preview = preview_canvas.resize(
+            (DESIGN_WIDTH, DESIGN_HEIGHT), Image.Resampling.LANCZOS
+        )
 
     # 点阵：远山/云气/圆相用有序点阵底层，清晰元素按最近色阈值叠上去
     crisp_canvas = Image.new("RGB", (CANVAS_WIDTH, CANVAS_HEIGHT), PAPER_RGB)
-    _draw_crisp(ImageDraw.Draw(crisp_canvas), label, layout)
+    draw_fn(ImageDraw.Draw(crisp_canvas))
     crisp_small = crisp_canvas.resize(
         (DESIGN_WIDTH, DESIGN_HEIGHT), Image.Resampling.LANCZOS
     )
@@ -1185,6 +1563,20 @@ def _render_layers(
             plate_bytes[i] = value
     plate = Image.frombytes("P", (DESIGN_WIDTH, DESIGN_HEIGHT), bytes(plate_bytes))
     plate.putpalette(_palette_bytes())
+    return plate, preview
+
+
+def _render_layers(
+    text: object, from_label: object = "宝贝"
+) -> tuple[Image.Image, Image.Image]:
+    """返回 (480×720 设计方向 P 模式点阵图, 480×720 平滑 RGB 预览图)。"""
+    cleaned = validate_text(text)
+    label = normalize_label(from_label)
+    layout = _plan_body(cleaned)
+    plate, preview = _compose_layers_from_draw(
+        lambda draw: _draw_crisp(draw, label, layout), include_preview=True
+    )
+    assert preview is not None
     return plate, preview
 
 
@@ -1329,6 +1721,44 @@ def validate_frame(frame: bytes) -> dict:
 def render_message(text: object, from_label: object = "宝贝") -> tuple[bytes, Image.Image]:
     """渲染一条来信，返回 (172800 字节帧, 480×720 平滑 RGB 预览图)。"""
     return _render_art(text, from_label)
+
+
+def render_pages(
+    text: object,
+    from_label: object = "宝贝",
+    title: object = "",
+    *,
+    previews: bool = False,
+) -> list[RenderedPage]:
+    """把长信自动分页渲染成多屏，每页返回 172800 字节 6 色帧。
+
+    默认不生成平滑预览图以加快批量导入；需要样张时传 previews=True。
+    """
+    cleaned = validate_long_text(text)
+    label = normalize_label(from_label)
+    clean_title = normalize_title(title)
+    layouts = layout_long_pages(cleaned, label, clean_title)
+    pages: list[RenderedPage] = []
+    for layout in layouts:
+        plate, preview = _compose_layers_from_draw(
+            lambda draw, layout=layout: _draw_long_crisp(
+                draw, label, clean_title, layout
+            ),
+            include_preview=previews,
+        )
+        frame = image_to_frame(plate)
+        pages.append(
+            RenderedPage(
+                frame=frame,
+                image=preview,
+                page_no=layout.page_no,
+                page_count=layout.page_count,
+                text=layout.text,
+                lines=list(layout.lines),
+                char_count=layout.char_count,
+            )
+        )
+    return pages
 
 
 def save_preview(image: Image.Image, path: Path) -> None:

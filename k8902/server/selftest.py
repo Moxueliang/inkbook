@@ -10,8 +10,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -47,7 +49,9 @@ from render import (  # noqa: E402
     DESIGN_WIDTH,
     FRAME_BYTES,
     FontError,
+    MAX_LONG_TEXT_CHARS,
     MAX_TEXT_CHARS,
+    MAX_TITLE_CHARS,
     PALETTE_RGB,
     RED_INDEX,
     GREEN_INDEX,
@@ -60,7 +64,9 @@ from render import (  # noqa: E402
     frame_to_pixels,
     image_to_frame,
     layout_body,
+    layout_long_pages,
     render_message,
+    render_pages,
     render_plate,
     save_preview,
     validate_frame,
@@ -509,6 +515,81 @@ def check_render(write_samples: bool, shell_base: Path | None) -> list[str]:
     else:
         raise AssertionError("非法旋转角度未被拦截")
 
+    # 长信自动分页渲染：多页、每页 172800 字节、合法 6 色、标题/页脚页码/正文不越界
+    long_title = "给子童的信 · 冬天、杂志和周末"
+    long_sample_text = (
+        "子童，周末快乐！今天给你写三个小故事，聊聊冬天、杂志和周末。\n\n"
+        "这两天气温降下来了，爸爸在广州也觉得好冷。一想到你睡觉爱翻来覆去，就担心你没盖好被子会冻着。"
+        "我刚下单给你买了一件 170 码的黑色羽绒服和几双厚袜子，希望它能陪你暖暖和和地过完这个冬天。\n\n"
+        "这周老师给我看，你想订两本杂志，一共 180 块钱。爱看书是一个好习惯，我很支持。"
+        "我们没把这笔钱拿去买甜饮料，而是订了杂志，这是一个超级棒的投资。\n\n"
+        "周末是从周三的期盼里长出来的。安静地写下当下的心情，给家人打电话、写信、寄东西，"
+        "去痛痛快快地爬山、跑步、晒太阳，再试试好玩的新工具。永远爱你的爸爸"
+    )
+    long_layouts = layout_long_pages(long_sample_text, "爸爸", long_title)
+    long_images = render_pages(long_sample_text, "爸爸", long_title, previews=True)
+    if len(long_images) != len(long_layouts) or len(long_images) < 2:
+        raise AssertionError(f"长信分页数量异常：{len(long_images)} / {len(long_layouts)}")
+    if "".join("".join(page.lines) for page in long_images).replace(" ", "") != (
+        "".join(long_sample_text.split())
+    ):
+        raise AssertionError("长信分页后文字丢失或被改写")
+    for index, page in enumerate(long_images, 1):
+        if page.page_no != index or page.page_count != len(long_images):
+            raise AssertionError(f"长信页码异常：{page.page_no}/{page.page_count}")
+        if len(page.frame) != FRAME_BYTES:
+            raise AssertionError(f"长信第 {index} 页帧长度不是 {FRAME_BYTES}")
+        if not (1 <= page.char_count <= 180):
+            raise AssertionError(f"长信第 {index} 页字数超出目标：{page.char_count}")
+        if len(page.lines) > 12:
+            raise AssertionError(f"长信第 {index} 页行数过多：{len(page.lines)}")
+        if index < len(long_images) and page.char_count < 80:
+            raise AssertionError(f"长信非末页字数过少：{page.char_count}")
+        stats = validate_frame(page.frame)
+        counts = stats["index_counts"]
+        if counts[YELLOW_INDEX] != 0:
+            raise AssertionError(f"长信第 {index} 页出现了黄色：{counts}")
+        for must in (INK_INDEX, RED_INDEX, GREEN_INDEX, BLUE_INDEX):
+            if counts[must] == 0:
+                raise AssertionError(f"长信第 {index} 页缺少颜色索引 {must}：{counts}")
+        if page.image is None or page.image.size != (DESIGN_WIDTH, DESIGN_HEIGHT):
+            raise AssertionError(f"长信第 {index} 页预览图尺寸不对")
+        if page.image.mode != "RGB":
+            raise AssertionError("长信预览图应为平滑 RGB 图")
+        body_bbox = _dark_bbox(page.image, (0, 138, DESIGN_WIDTH, 552))
+        if body_bbox is None or body_bbox[3] > 548:
+            raise AssertionError(f"长信正文越界：{body_bbox} (page {index})")
+        page_bbox = _dark_bbox(page.image, (340, 655, DESIGN_WIDTH, 700))
+        if page_bbox is None or page_bbox[2] - page_bbox[0] < 18:
+            raise AssertionError(f"长信页脚页码不可见：{page_bbox} (page {index})")
+    first_title_bbox = _dark_bbox(long_images[0].image, (0, 64, DESIGN_WIDTH, 138))
+    if first_title_bbox is None or first_title_bbox[2] - first_title_bbox[0] < 60:
+        raise AssertionError(f"长信第一页顶部没有标题：{first_title_bbox}")
+
+    single_long_page = render_pages("简短但超过六十字的一封信，用来确认长信渲染器也能只排出一页。", "宝贝")
+    if len(single_long_page) != 1 or single_long_page[0].page_count != 1:
+        raise AssertionError("长信渲染器对短文本应返回单页")
+    validate_frame(single_long_page[0].frame)
+
+    for bad_long in ("", "   \n\t ", "爱" * (MAX_LONG_TEXT_CHARS + 1)):
+        try:
+            render_pages(bad_long, "爸爸")
+        except RenderError:
+            pass
+        else:
+            raise AssertionError(f"非法长信正文未被拒绝：{bad_long[:20]!r}")
+    try:
+        render_pages("正文", "爸爸", "标" * (MAX_TITLE_CHARS + 1))
+    except RenderError:
+        pass
+    else:
+        raise AssertionError("超长标题未被拒绝")
+    notes.append(
+        f"长信分页：{len(long_sample_text)} 字 -> {len(long_images)} 页，"
+        f"每页 {min(p.char_count for p in long_images)}–{max(p.char_count for p in long_images)} 字 / "
+        f"{min(len(p.lines) for p in long_images)}–{max(len(p.lines) for p in long_images)} 行，帧长与索引合法"
+    )
+
     if write_samples:
         if not DEFAULT_BIN_PATH.is_file() or DEFAULT_BIN_PATH.stat().st_size != FRAME_BYTES:
             raise AssertionError(f"默认底部图未正确写入：{DEFAULT_BIN_PATH}")
@@ -561,10 +642,12 @@ def check_api() -> list[str]:
         bad_cases = [
             ({}, 400),
             ({"text": "   "}, 400),
-            ({"text": "爱" * (MAX_TEXT_CHARS + 1)}, 400),
+            ({"text": "爱" * (MAX_LONG_TEXT_CHARS + 1)}, 400),
             ({"text": "加我微信聊"}, 400),
             ({"text": "看看 https://example.com"}, 400),
             ({"text": "记得喝水", "from_label": "很" * 13}, 400),
+            ({"text": "记得喝水", "title": "标" * (MAX_TITLE_CHARS + 1)}, 400),
+            ({"text": "记得喝水", "kind": "unknown"}, 400),
         ]
         for payload, status in bad_cases:
             resp = client.post(f"/api/v1/invites/{invite}/messages", json=payload)
@@ -652,6 +735,354 @@ def check_api() -> list[str]:
     return notes
 
 
+def _seed_subprocess_env() -> dict:
+    env = os.environ.copy()
+    try:
+        import flask  # type: ignore
+
+        flask_parent = str(Path(flask.__file__).resolve().parent.parent)
+        existing = env.get("PYTHONPATH", "")
+        parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+        if flask_parent not in parts:
+            parts.insert(0, flask_parent)
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+    except Exception:
+        pass
+    return env
+
+
+def check_long_and_loop() -> list[str]:
+    notes: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="love-long-") as tmp:
+        app = create_app(tmp)
+        seed = app.config.get("SEED_INFO")
+        if not seed:
+            raise AssertionError("空数据库没有自动生成示例设备与邀请码")
+        device_id = seed["device_id"]
+        token = seed["device_token"]
+        invite = seed["invite_token"]
+        auth = {"Authorization": f"Bearer {token}"}
+        client = app.test_client()
+
+        long_title = "给子童的信 · 冬天、杂志和周末"
+        long_text = (
+            "2026 年 12 月 20 日\n\n"
+            "子童，周末快乐！今天给你写三个小故事，聊聊冬天、杂志和周末。\n\n"
+            "这两天气温降下来了，爸爸在广州也觉得好冷。一想到你睡觉爱翻来覆去，就担心你没盖好被子会冻着。"
+            "我刚下单给你买了一件 170 码的黑色羽绒服和几双厚袜子，希望它能陪你暖暖和和地过完这个冬天。\n\n"
+            "这周老师给我看，你想订两本杂志，一共 180 块钱。爱看书是一个好习惯，我很支持。"
+            "我们没把这笔钱拿去买甜饮料，而是订了杂志，这是一个超级棒的投资。\n\n"
+            "周末是从周三的期盼里长出来的。安静地写下当下的心情，给家人打电话、写信、寄东西，"
+            "去痛痛快快地爬山、跑步、晒太阳，再试试好玩的新工具。永远爱你的爸爸"
+        )
+        resp = client.post(
+            f"/api/v1/invites/{invite}/messages",
+            json={
+                "text": long_text,
+                "from_label": "爸爸",
+                "title": long_title,
+                "kind": "daughter",
+            },
+        )
+        assert resp.status_code == 201, resp.get_json()
+        long_resp = resp.get_json()
+        page_count = long_resp["page_count"]
+        message_ids = long_resp["message_ids"]
+        if page_count < 2 or len(message_ids) != page_count:
+            raise AssertionError(f"长文本分页数异常：{long_resp}")
+        assert long_resp["message_id"] == message_ids[0]
+        assert long_resp["title"] == long_title and long_resp["kind"] == "daughter"
+        assert long_resp["text"] == long_text
+        assert long_resp["image_bytes"] == FRAME_BYTES
+        assert long_resp["image_url"] == f"/api/v1/images/{message_ids[0]}.bin"
+
+        db_path = Path(tmp) / "love.sqlite3"
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT id, kind, title, page_no, page_count, loop, status, text "
+            "FROM messages WHERE device_id = ? ORDER BY created_at, rowid",
+            (device_id,),
+        ).fetchall()
+        conn.close()
+        if len(rows) != page_count:
+            raise AssertionError(f"分页消息入库数量不对：{len(rows)} vs {page_count}")
+        for index, row in enumerate(rows, 1):
+            assert row["id"] == message_ids[index - 1]
+            assert row["kind"] == "daughter" and row["title"] == long_title
+            assert row["page_no"] == index and row["page_count"] == page_count
+            assert row["loop"] == 0 and row["status"] == "pending"
+            assert row["text"].strip()
+            bin_path = Path(tmp) / "images" / f"{row['id']}.bin"
+            if bin_path.stat().st_size != FRAME_BYTES:
+                raise AssertionError(f"分页点阵文件大小不对：{bin_path}")
+
+        for index, expected_id in enumerate(message_ids, 1):
+            resp = client.get(f"/api/v1/devices/{device_id}/next", headers=auth)
+            assert resp.status_code == 200, resp.get_data(as_text=True)
+            body = resp.get_json()
+            assert body["message_id"] == expected_id
+            assert body["page_no"] == index and body["page_count"] == page_count
+            assert body["kind"] == "daughter" and body["title"] == long_title
+            assert body["image_bytes"] == FRAME_BYTES
+            image_resp = client.get(body["image_url"], headers=auth)
+            assert image_resp.status_code == 200
+            frame = image_resp.get_data()
+            if len(frame) != FRAME_BYTES:
+                raise AssertionError(f"下载的第 {index} 页不是 {FRAME_BYTES} 字节")
+            validate_frame(frame)
+            ack = client.post(
+                f"/api/v1/devices/{device_id}/messages/{expected_id}/ack",
+                headers=auth,
+                json={"shown_seconds": 30},
+            )
+            assert ack.status_code == 200, ack.get_json()
+
+        resp = client.get(f"/api/v1/devices/{device_id}/next", headers=auth)
+        assert resp.status_code == 204, "loop=0 的长信读完后应返回 204"
+        notes.append(
+            f"长文本 POST -> {page_count} 页 -> 逐页 next/下载/ack -> 204（loop=0）通过"
+        )
+
+        # 循环队列：用 seed_letters.py 导入 2 封测试信，验证 loop=1 读完回到第一页与幂等重跑
+        seed_device = "860000000000777"
+        seed_token = "dev_seed_fixed_token_123"
+        seed_auth = {"Authorization": f"Bearer {seed_token}"}
+        letters_json = Path(tmp) / "test_letters.json"
+        letters_data = [
+            {
+                "order": 1,
+                "title": "给子童的信 · 第一封测试信",
+                "from_label": "爸爸",
+                "text": (
+                    "子童，你好！这是第一封测试信。\n\n"
+                    "爸爸想告诉你，无论你在哪里，爸爸都会陪着你。"
+                    "记得好好吃饭，记得早点睡觉，记得抬头看看天上的云。"
+                    "生活里会有很多有趣的小事，也会有让你难过的时候，"
+                    "这些都可以慢慢讲给爸爸听。\n\n"
+                    "今天爸爸想和你聊聊写信这件事。文字是很奇妙的，"
+                    "它能把心里的话留下来，也能让想念的人读到。"
+                    "你可以写下今天吃到的好吃的，也可以写下你在学校遇到的朋友，"
+                    "还可以画一朵小花送给爸爸。"
+                    "\n\n" + "爱你的爸爸"
+                ),
+            },
+            {
+                "order": 2,
+                "title": "给子童的信 · 第二封测试信",
+                "from_label": "爸爸",
+                "text": (
+                    "子童，周末快乐！这是第二封测试信。\n\n"
+                    "我们聊聊这个周末做了什么好玩的事情，"
+                    "聊聊你喜欢的书、喜欢的画，还有下一次想去的地方。"
+                    "等下次见面的时候，爸爸想和你一起去公园散步，"
+                    "一起看看树叶和天空，再一起吃一顿热乎乎的饭。\n\n"
+                    "周末其实很特别，它藏在等待和期待里面。"
+                    "从周三开始，我们就可以慢慢想想周末要做什么，"
+                    "可以给朋友打个电话，也可以安安静静地把心情写下来。"
+                    "爸爸觉得，认真度过周末的人，也会认真度过每一天。"
+                    "\n\n" + "永远爱你的爸爸"
+                ),
+            },
+        ]
+        letters_json.write_text(
+            json.dumps(letters_data, ensure_ascii=False), encoding="utf-8"
+        )
+        seed_script = SERVER_DIR / "seed_letters.py"
+        seed_cmd = [
+            sys.executable,
+            str(seed_script),
+            "--json",
+            str(letters_json),
+            "--device",
+            seed_device,
+            "--name",
+            "女儿工牌",
+            "--label",
+            "爸爸",
+            "--token",
+            seed_token,
+            "--data-dir",
+            tmp,
+        ]
+        env = _seed_subprocess_env()
+        first_run = subprocess.run(
+            seed_cmd, capture_output=True, text=True, env=env, timeout=120
+        )
+        if first_run.returncode != 0:
+            raise AssertionError(
+                f"seed_letters.py 首次运行失败：{first_run.stderr}\n{first_run.stdout}"
+            )
+        if seed_token not in first_run.stdout or "/send/" not in first_run.stdout:
+            raise AssertionError(f"seed_letters.py 未打印 token/投信链接：{first_run.stdout}")
+
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        seed_rows = conn.execute(
+            "SELECT id, kind, title, page_no, page_count, loop, status, "
+            "shown_at, acked_at FROM messages WHERE device_id = ? "
+            "ORDER BY created_at, rowid",
+            (seed_device,),
+        ).fetchall()
+        conn.close()
+        total_seed_pages = len(seed_rows)
+        if total_seed_pages < 4:
+            raise AssertionError(f"seed_letters.py 导入页数异常：{total_seed_pages}")
+        seed_ids = [row["id"] for row in seed_rows]
+        for row in seed_rows:
+            assert row["kind"] == "daughter" and row["loop"] == 1
+            assert row["status"] == "pending" and row["page_no"] >= 1
+            if row["title"] not in {item["title"] for item in letters_data}:
+                raise AssertionError(f"seed 信标题异常：{row['title']}")
+        first_letter_pages = sum(
+            1 for row in seed_rows if row["title"] == letters_data[0]["title"]
+        )
+        expected_titles = [letters_data[0]["title"]] * first_letter_pages + [
+            letters_data[1]["title"]
+        ] * (len(seed_rows) - first_letter_pages)
+        if first_letter_pages < 2 or [row["title"] for row in seed_rows] != expected_titles:
+            raise AssertionError("seed 信件入队顺序不是按 order 排列")
+
+        first_page_id = seed_ids[0]
+        for index, expected_id in enumerate(seed_ids, 1):
+            resp = client.get(f"/api/v1/devices/{seed_device}/next", headers=seed_auth)
+            assert resp.status_code == 200, resp.get_data(as_text=True)
+            body = resp.get_json()
+            assert body["message_id"] == expected_id
+            assert body["kind"] == "daughter" and body["loop"] is True
+            if index == 1:
+                assert body["title"] == letters_data[0]["title"]
+                assert body["page_no"] == 1
+            image_resp = client.get(body["image_url"], headers=seed_auth)
+            assert image_resp.status_code == 200
+            validate_frame(image_resp.get_data())
+            ack = client.post(
+                f"/api/v1/devices/{seed_device}/messages/{expected_id}/ack",
+                headers=seed_auth,
+                json={"shown_seconds": 30},
+            )
+            assert ack.status_code == 200, ack.get_json()
+
+        # 最后一页 ack 后，/next 自动重置 loop=1 消息并回到第一页
+        resp = client.get(f"/api/v1/devices/{seed_device}/next", headers=seed_auth)
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        loop_back = resp.get_json()
+        assert loop_back["message_id"] == first_page_id
+        assert loop_back["page_no"] == 1 and loop_back["title"] == letters_data[0]["title"]
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        reset_rows = conn.execute(
+            "SELECT status, shown_at, acked_at FROM messages WHERE device_id = ?",
+            (seed_device,),
+        ).fetchall()
+        conn.close()
+        if any(
+            row["status"] != "pending"
+            or row["shown_at"] is not None
+            or row["acked_at"] is not None
+            for row in reset_rows
+        ):
+            raise AssertionError("loop 重置后 ack/状态未清空")
+        # 普通 loop=0 设备仍为 204，不受循环队列影响
+        resp = client.get(f"/api/v1/devices/{device_id}/next", headers=auth)
+        assert resp.status_code == 204
+
+        second_run = subprocess.run(
+            seed_cmd, capture_output=True, text=True, env=env, timeout=120
+        )
+        if second_run.returncode != 0:
+            raise AssertionError(
+                f"seed_letters.py 重复运行失败：{second_run.stderr}\n{second_run.stdout}"
+            )
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        new_rows = conn.execute(
+            "SELECT id, kind, loop, status FROM messages WHERE device_id = ? "
+            "ORDER BY created_at, rowid",
+            (seed_device,),
+        ).fetchall()
+        conn.close()
+        new_ids = [row["id"] for row in new_rows]
+        if len(new_rows) != total_seed_pages:
+            raise AssertionError(
+                f"seed_letters.py 重复运行导致消息翻倍：{len(new_rows)} vs {total_seed_pages}"
+            )
+        if set(new_ids) & set(seed_ids):
+            raise AssertionError("seed_letters.py 重复运行未清理旧 daughter 消息")
+        for old_id in seed_ids:
+            if (Path(tmp) / "images" / f"{old_id}.bin").exists():
+                raise AssertionError(f"旧点阵文件未清理：{old_id}.bin")
+        resp = client.get(f"/api/v1/devices/{seed_device}/next", headers=seed_auth)
+        assert resp.status_code == 200
+        assert resp.get_json()["message_id"] == new_ids[0]
+        resp = client.post(
+            f"/api/v1/devices/{seed_device}/messages/{new_ids[0]}/ack",
+            headers=seed_auth,
+            json={"shown_seconds": 30},
+        )
+        assert resp.status_code == 200
+
+        # 旧库兼容迁移：缺列旧 messages 表能自动补列且旧数据不崩
+        old_dir = Path(tmp) / "old-schema"
+        old_dir.mkdir()
+        old_conn = sqlite3.connect(str(old_dir / "love.sqlite3"))
+        old_conn.executescript(
+            """
+            CREATE TABLE devices (
+                id TEXT PRIMARY KEY,
+                token TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE invites (
+                token TEXT PRIMARY KEY,
+                device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                label TEXT NOT NULL DEFAULT '宝贝',
+                revoked INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                invite_token TEXT,
+                from_label TEXT NOT NULL,
+                text TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                shown_at TEXT,
+                acked_at TEXT
+            );
+            INSERT INTO devices (id, token, name, created_at)
+                VALUES ('860000000000999', 'dev_old', '旧工牌', '2026-01-01T00:00:00Z');
+            INSERT INTO invites (token, device_id, label, revoked, created_at)
+                VALUES ('inv_old', '860000000000999', '宝贝', 0, '2026-01-01T00:00:00Z');
+            INSERT INTO messages (id, device_id, invite_token, from_label, text, status, created_at)
+                VALUES ('msg_old', '860000000000999', 'inv_old', '宝贝', '旧消息', 'acked',
+                        '2026-01-01T00:00:00Z');
+            """
+        )
+        old_conn.commit()
+        old_conn.close()
+        create_app(old_dir, seed=False)
+        old_conn = sqlite3.connect(str(old_dir / "love.sqlite3"))
+        columns = {row[1] for row in old_conn.execute("PRAGMA table_info(messages)")}
+        for required in ("kind", "title", "page_no", "page_count", "loop"):
+            if required not in columns:
+                raise AssertionError(f"旧库迁移缺少列：{required}")
+        migrated = old_conn.execute(
+            "SELECT kind, title, page_no, page_count, loop FROM messages WHERE id='msg_old'"
+        ).fetchone()
+        old_conn.close()
+        if tuple(migrated) != ("message", "", 1, 1, 0):
+            raise AssertionError(f"旧消息迁移默认值异常：{migrated}")
+
+        notes.append(
+            f"循环队列（{total_seed_pages} 页）读完最后一页自动回到第一页；"
+            "seed_letters.py 幂等重跑不翻倍；旧库迁移通过"
+        )
+    return notes
+
+
 def _resolve_shell_base(arg_value: str | None) -> Path | None:
     if arg_value:
         return Path(arg_value).expanduser()
@@ -683,6 +1114,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         render_notes = check_render(args.write_samples, shell_base)
         api_notes = check_api()
+        long_notes = check_long_and_loop()
     except (AssertionError, RenderError, FontError, OSError, sqlite3.Error) as exc:
         print(f"自检失败：{exc}", file=sys.stderr)
         return 1
@@ -691,6 +1123,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  - {line}")
     print("服务端自检通过：")
     for line in api_notes:
+        print(f"  - {line}")
+    for line in long_notes:
         print(f"  - {line}")
     print(
         f"全部通过：帧大小 {FRAME_BYTES} 字节；缓冲区 {BUFFER_WIDTH}×{BUFFER_HEIGHT}；"

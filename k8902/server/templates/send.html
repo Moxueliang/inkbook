@@ -91,6 +91,23 @@
       border-color: #dc9a92;
       box-shadow: 0 0 0 4px rgba(201, 88, 79, 0.10);
     }
+    input.title-input {
+      width: 100%;
+      padding: 12px 14px;
+      border: 1.5px solid var(--line);
+      border-radius: 14px;
+      background: #fffefb;
+      color: var(--ink);
+      font: inherit;
+      font-size: 16px;
+      outline: none;
+      transition: border-color .18s ease, box-shadow .18s ease;
+    }
+    input.title-input::placeholder { color: #c4b6a8; }
+    input.title-input:focus {
+      border-color: #dc9a92;
+      box-shadow: 0 0 0 4px rgba(201, 88, 79, 0.10);
+    }
     .meta {
       display: flex;
       justify-content: space-between;
@@ -191,14 +208,18 @@
       </svg>
       <h1>写一封来自爱的信</h1>
       {% if valid %}
-      <p class="subtitle">一句话就好，它会出现在「{{ device_name }}」的电子工牌上。</p>
+      <p class="subtitle">一句话也好，一封长信也好，它会出现在「{{ device_name }}」的电子工牌上。</p>
       <form id="love-form" action="/api/v1/invites/{{ invite_token }}/messages" method="post" novalidate>
         <label class="field-label" for="text">想说的话</label>
-        <textarea id="text" name="text" maxlength="{{ 60 }}" placeholder="例如：记得喝水，今天也要好好吃饭。" autofocus></textarea>
+        <textarea id="text" name="text" maxlength="{{ 6000 }}" placeholder="例如：记得喝水，今天也要好好吃饭。" autofocus></textarea>
         <div class="meta">
-          <span>一次只显示一封，不催回复</span>
-          <span id="counter" class="counter">0 / 60</span>
+          <span>一次只显示一屏，不催回复</span>
+          <span id="counter" class="counter">0 / 6000</span>
         </div>
+
+        <label class="field-label" for="title">标题（可选）</label>
+        <input class="title-input" id="title" name="title" type="text" maxlength="100" placeholder="例如：给子童的信 · 冬天、杂志和周末">
+        <div style="height: 18px"></div>
 
         <span class="field-label">这封信来自</span>
         {% set labels = ['宝贝', '自己', '漂流瓶', '女儿'] %}
@@ -215,7 +236,7 @@
         <button class="send" id="send-btn" type="submit">寄出这句话</button>
         <div id="result" class="result" role="status" aria-live="polite"></div>
       </form>
-      <p class="hint">1–60 字以内 · 不显示你的真实姓名 · 不要求回复</p>
+      <p class="hint">1–6000 字，超过 60 字会自动分页成多屏，按键翻页<br>不显示你的真实姓名 · 不要求回复</p>
       {% else %}
       <div class="invalid">
         <p>{{ error }}</p>
@@ -231,11 +252,12 @@
     (function () {
       var form = document.getElementById('love-form');
       var text = document.getElementById('text');
+      var titleInput = document.getElementById('title');
       var counter = document.getElementById('counter');
       var button = document.getElementById('send-btn');
       var result = document.getElementById('result');
       var inviteToken = {{ invite_token|tojson }};
-      var maxChars = 60;
+      var maxChars = 6000;
 
       function updateCounter() {
         var len = Array.from(text.value.trim()).length;
@@ -260,26 +282,33 @@
           return;
         }
         if (len > maxChars) {
-          showResult('error', '这封信有点长，先写 60 字以内好吗？');
+          showResult('error', '这封信太长了，最多 6000 字，可以分几封寄出。');
           return;
         }
         var selected = form.querySelector('input[name="from_label"]:checked');
         var fromLabel = selected ? selected.value : '宝贝';
+        var payload = { text: content, from_label: fromLabel };
+        if (titleInput && titleInput.value.trim()) {
+          payload.title = titleInput.value.trim();
+        }
         button.disabled = true;
         button.textContent = '正在寄出…';
         result.className = 'result';
         fetch('/api/v1/invites/' + encodeURIComponent(inviteToken) + '/messages', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: content, from_label: fromLabel })
+          body: JSON.stringify(payload)
         }).then(function (response) {
           return response.json().catch(function () { return {}; }).then(function (data) {
             return { ok: response.ok, status: response.status, data: data };
           });
         }).then(function (res) {
           if (res.ok) {
-            showResult('ok', '已经寄出啦。TA 下次按键取信时，就会看到这句话。');
+            var pages = res.data.page_count || 1;
+            var suffix = pages > 1 ? '（共 ' + pages + ' 屏，按键翻页）' : '';
+            showResult('ok', '已经寄出啦。TA 下次按键取信时，就会看到这封信' + suffix + '。');
             text.value = '';
+            if (titleInput) { titleInput.value = ''; }
             updateCounter();
           } else {
             showResult('error', res.data.error || '寄出没有成功，请稍后再试一次。');

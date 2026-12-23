@@ -69,10 +69,11 @@ k8902/
 ├── server/                       # Python 3 + Pillow + Flask 本地渲染/投递服务
 │   ├── render.py                 # 来信 → 6 色 4-bit 点阵 (.bin) + PNG 预览
 │   ├── app.py                    # Flask + SQLite 本地 MVP 服务（发信、取信、下载、ack）
+│   ├── seed_letters.py           # 导入本机私有「给女儿的信」JSON，分页入队（loop=1，可重复运行）
 │   ├── selftest.py               # 渲染自检 + API 全链路自检；可生成样例
 │   ├── templates/send.html       # /send/<invite_token> 投递页
 │   ├── requirements.txt          # Flask>=3.0、Pillow>=10.0
-│   └── data/                     # 运行时 SQLite 与点阵文件（已 gitignore，不提交）
+│   └── data/                     # 运行时 SQLite、点阵文件与私有 daughter_letters.json（已 gitignore，不提交）
 └── preview/                      # 样例平滑预览 PNG（480×720）、hero_shell.png 与 with-shell/*_shell.png
 ```
 
@@ -174,8 +175,8 @@ python3 app.py --create-device 861234567890123 --name 我的工牌 --label 宝�
 | 方法 | 路径 | 鉴权 | 说明 |
 |---|---|---|---|
 | GET | `/send/<invite_token>` | 无 | 极简投递页（手机浏览器打开即可发信） |
-| POST | `/api/v1/invites/<invite_token>/messages` | 无（凭邀请码） | JSON 或表单：`{"text": "记得喝水", "from_label": "宝贝"}`；1–60 字、简单敏感词/链接校验；返回 `201` + `message_id` |
-| GET | `/api/v1/devices/<device_id>/next` | `Authorization: Bearer <device_token>` | 取最早一条待显示消息；无消息返回 `204`；响应含 `message_id`、`image_url`、`image_bytes` 等 |
+| POST | `/api/v1/invites/<invite_token>/messages` | 无（凭邀请码） | JSON 或表单：`text`（1–6000 字）、`from_label`、`title`（可选，≤100 字）、`kind`（可选，`message`/`note`/`daughter`，默认 `message`）；短文单页，长文自动分页、每页一条入队；返回 `201` + `message_id`（第一页）、`message_ids`、`page_count` 等 |
+| GET | `/api/v1/devices/<device_id>/next` | `Authorization: Bearer <device_token>` | 取最早一条待显示消息（一页一屏）；无消息返回 `204`；响应含 `message_id`、`image_url`、`image_bytes`、`kind`、`title`、`page_no`、`page_count`、`loop` 等 |
 | GET | `/api/v1/images/<message_id>.bin` | `Authorization: Bearer <device_token>` | 下载该消息的 172800 字节点阵（只允许消息所属设备的 token） |
 | POST | `/api/v1/devices/<device_id>/messages/<message_id>/ack` | `Authorization: Bearer <device_token>` | 确认已显示；幂等；可带 `shown_at`、`shown_seconds` |
 
@@ -183,6 +184,47 @@ python3 app.py --create-device 861234567890123 --name 我的工牌 --label 宝�
 
 说明：设备 token 与投信 invite token 分离；点阵下载也要求设备 token，避免仅凭消息 ID 读到内容。
 这仍是本地 MVP：**不含生产级鉴权、多用户/账号、漂流瓶审核后台、限流、HTTPS 终止、定时信与过期清理**。
+
+### 长信自动分页、循环队列与 `seed_letters.py`
+
+- **长文本自动分页（每页一屏、按键翻页）**：`POST .../messages` 的 `text` 超过 60 字时，
+  服务端自动调用 `render_pages` 排成多屏，每页作为一条 message 入队（同一 `batch_id`，共享
+  `title`/`from_label`/`kind`/`page_count`，`loop=0`，`page_no` 从 1 递增）。
+  设备端无需改逻辑：每次侧键短按请求 `/next` 拿下一页并下载对应 `.bin`，显示后 ack 即可；
+  第一页顶部显示标题，页脚带 `来自爱的信 · letters-from-love` 和清晰页码 `1/N`。
+  超过 6000 字返回 `400` 明确错误；空文本、敏感词/链接仍会被拒绝（对全文校验）。
+- **循环队列（女儿的信读完自动回第一封）**：`loop=1` 的消息（`kind='daughter'`）全部 ack 后，
+  下一次 `/next` 发现没有任何 pending 消息时，会把该设备所有 `loop=1` 且已 ack 的消息重置为
+  `pending`（清空 `shown_at`/`acked_at`），并交回最早一封，因此 11 封信会自动回到第一封，可反复看。
+  `loop=0` 的普通消息不受影响：读完后 `/next` 仍返回 `204`。
+- **Flash / 手机投递调用方式**：手机 Flash 软件或任意 HTTP 客户端都知道投信链接里的
+  `invite_token` 后，直接 `POST /api/v1/invites/<invite_token>/messages`，
+  JSON 字段为 `text`（必填，1–6000 字）、`from_label`（可选，如 `爸爸`/`宝贝`）、`title`（可选，≤100 字）、
+  `kind`（可选，`message`/`note`/`daughter`，默认 `message`）；也支持表单提交。
+  返回 `201`：`message_id`（第一页，兼容旧字段）、`message_ids`（全部页 id）、`page_count`、
+  `image_url`、`image_bytes`、`title`、`kind` 等。示例：
+
+  ```bash
+  curl -s -X POST "$BASE/api/v1/invites/$INVITE/messages" \
+    -H 'Content-Type: application/json' \
+    -d '{"text":"子童，周末快乐！……（长信正文，可含空行分段）","from_label":"爸爸","title":"给子童的信 · 冬天、杂志和周末","kind":"daughter"}'
+  ```
+
+- **导入 11 封给女儿的信（本机私有数据，不进 git）**：JSON 结构为
+  `[{"order":1,"title":"...","from_label":"爸爸","text":"..."}, ...]`，放在
+  `k8902/server/data/daughter_letters.json`（`data/` 已 gitignore，**请勿提交私人内容**）。
+  导入脚本：
+
+  ```bash
+  cd k8902/server
+  python3 seed_letters.py --json data/daughter_letters.json --device <真机IMEI> \
+    --name 女儿工牌 --label 爸爸 [--token <可选设备token>] [--data-dir <数据目录>]
+  ```
+
+  若设备不存在会创建设备与投信链接（`--token` 不指定则随机生成并打印）；按 `order` 逐封分页入队，
+  `kind='daughter'`、`loop=1`、`from_label=爸爸`，最后打印设备 token、投信链接和总页数。
+  可重复运行且幂等：同一设备已有 `daughter`/`loop=1` 消息时会先清掉旧的（含点阵文件）再重新入队，不会翻倍；
+  `--data-dir` 可指向临时目录用于测试。
 
 ### curl 发信 / 取信示例
 
@@ -200,6 +242,11 @@ curl -s -X POST "$BASE/api/v1/invites/$INVITE/messages" \
 # 也可以直接表单提交（投递页在无 JS 时也走这个接口）
 curl -s -X POST "$BASE/api/v1/invites/$INVITE/messages" \
   --data-urlencode 'text=今天也要开心' --data-urlencode 'from_label=女儿'
+
+# 长信（>60 字自动分页成多屏；title/kind 可选）
+curl -s -X POST "$BASE/api/v1/invites/$INVITE/messages" \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"子童，周末快乐！……","from_label":"爸爸","title":"给子童的信 · 冬天、杂志和周末","kind":"daughter"}'
 
 # 2) 设备取下一封（无消息时 204）
 curl -s -H "Authorization: Bearer $TOKEN" "$BASE/api/v1/devices/$IMEI/next"
@@ -226,6 +273,13 @@ curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" \
 - 画布：物理 **480×720 竖屏**设计，再按配置旋转成 **720×480** 逻辑缓冲区；
 - 颜色索引：黑 `0`、白 `1`、黄 `2`、红 `3`、蓝 `5`、绿 `6`（`0x4` 不会出现）；
 - 打包：4-bit，两像素/字节，stride 360 字节，输出固定 **172800 字节**；
+- **短消息与长信分页**：`render_message(text, from_label)` 保持 1–60 字单屏不变；
+  长信使用 `render_pages(text, from_label, title="")` 自动分页，返回多页（每页同样是 480×720 设计 /
+  720×480 逻辑缓冲 / 172800 字节合法六色 `.bin`）。长信正文缩小到 24px 楷体/宋体、最多 10 行，
+  每页约 100–180 字，行高 1.55 倍，按标点/句子均衡断行与均衡分页，避免页末只剩一两个字；
+  空行分段保留段落间距；第一页顶部显示标题，页脚左侧为 `来自爱的信 · letters-from-love` 与小印，
+  右侧是清晰页码 `1/N`；仍沿用宣纸底、朱红小印、底部淡墨远山、墨绿竹叶与淡青水纹。
+  输入允许 1–6000 字（超长/空文本/超长标题返回明确 `RenderError`），单篇几页到十几页可秒级渲染；
 - **视觉方向：水墨信笺 / 国画风**：宣纸白底、墨黑字、大量留白；顶部来源做成落款样式——朱红小印「信」+
   `来自 · 宝贝/自己/漂流瓶/女儿`（去掉西式红心与黄色短线）；页脚小字 `来自爱的信 · letters-from-love` +
   小印「爱」；底部淡墨远山、云气留白、墨绿竹叶与淡青水纹，右上角一笔很淡的水墨圆相；
@@ -284,7 +338,7 @@ python3 selftest.py --write-samples
 2. 取得真机 IMEI（设备包装、Luatools 日志或 `AT+CGSN`，也可先在设备日志里看 `hmeta.devid()`），
    执行 `python3 app.py --create-device <真机IMEI> --name 我的工牌 --label 宝贝`，记下 `device_token` 与投信链接；
    - 如果只想先用示例设备/curl 模拟，直接用启动时自动生成的 `860000000000001` 与 token；
-3. 在电脑/手机上打开 `http://<服务器局域网IP>:5000/send/<invite_token>`，写一句 1–60 字的信并选择来源标签，点「寄出这句话」；
+3. 在电脑/手机上打开 `http://<服务器局域网IP>:5000/send/<invite_token>`，写一句话或一封长信（1–6000 字，长信自动分页）并选择来源标签，点「寄出这句话」；
 4. 固件侧：复制 `config.lua.example` 为 `config.lua`，填 `BASE_URL = "http://<服务器局域网IP>:5000"` 与 `DEVICE_TOKEN`，
    按 Luatools 步骤烧录；插 USB 上电，观察日志出现 `fromlove boot` 与 `watchdog feed pulse sent`；
 5. **侧键短按**（或断电重启）触发取信：设备应依次打印 `download 200`、`displayed love message ...`、`ack ok ...`，
@@ -305,6 +359,8 @@ python3 selftest.py --write-samples
 正文用楷体（ukai.ttc），断行符合标点优先与均衡要求（如「记得喝水，」/「今天也要好好吃饭。」），
 60 字长文 6 行均衡排下；样例 `.bin` 长度 172800 且索引全部落在 `{0,1,2,3,5,6}`，
 黄色索引为 0，朱红/墨绿/淡青只出现在印章/竹叶/水纹区域，远山点阵疏密在 3%–35% 之间；
+`selftest.py` 还覆盖长文本 POST 自动分页、每页 172800 字节与合法索引、逐页 `/next`→ack→`204`（loop=0）、
+`seed_letters.py` 导入后 loop=1 读完自动回到第一页（幂等重跑不翻倍）以及旧库自动补列迁移；
 `selftest.py` 的 API 全链路仍通过，
 真实启动 Flask 后用 curl 跑通发信（JSON/表单）→ `next` → 下载 172800 字节 → `ack` → `204`；
 Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境跑通「取信→下载→drawIndex4(172800)→ack→空闲」控制流。

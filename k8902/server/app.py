@@ -38,8 +38,10 @@ from render import (
     MAX_LABEL_CHARS,
     MAX_TEXT_CHARS,
     RenderError,
-    normalize_text,
+    normalize_title,
     render_message,
+    render_pages,
+    validate_long_text,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -65,6 +67,7 @@ SENSITIVE_WORDS = (
     "滚蛋",
 )
 URL_RE = re.compile(r"https?://|www\.", re.IGNORECASE)
+VALID_MESSAGE_KINDS = ("message", "note", "daughter")
 
 LANDING_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -148,11 +151,34 @@ def init_db(data_dir: Path) -> None:
                 status TEXT NOT NULL DEFAULT 'pending',
                 created_at TEXT NOT NULL,
                 shown_at TEXT,
-                acked_at TEXT
+                acked_at TEXT,
+                kind TEXT NOT NULL DEFAULT 'message',
+                title TEXT NOT NULL DEFAULT '',
+                page_no INTEGER NOT NULL DEFAULT 1,
+                page_count INTEGER NOT NULL DEFAULT 1,
+                loop INTEGER NOT NULL DEFAULT 0,
+                batch_id TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_messages_device_status
                 ON messages(device_id, status, created_at);
             """
+        )
+        # 兼容旧库：按 PRAGMA table_info 检查缺失列后逐列 ALTER TABLE。
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+        migrations = (
+            ("kind", "TEXT NOT NULL DEFAULT 'message'"),
+            ("title", "TEXT NOT NULL DEFAULT ''"),
+            ("page_no", "INTEGER NOT NULL DEFAULT 1"),
+            ("page_count", "INTEGER NOT NULL DEFAULT 1"),
+            ("loop", "INTEGER NOT NULL DEFAULT 0"),
+            ("batch_id", "TEXT NOT NULL DEFAULT ''"),
+        )
+        for name, declaration in migrations:
+            if name not in columns:
+                conn.execute(f"ALTER TABLE messages ADD COLUMN {name} {declaration}")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_device_loop "
+            "ON messages(device_id, loop, status)"
         )
         conn.commit()
     finally:
@@ -206,6 +232,211 @@ def create_device(data_dir: Path, device_id: str, name: str = "", label: str = "
         conn.close()
 
 
+def ensure_device(
+    data_dir: Path,
+    device_id: str,
+    name: str = "",
+    label: str = "宝贝",
+    token: str | None = None,
+) -> dict:
+    """确保设备存在；不存在则创建设备与投信链接，可选指定 device token。"""
+    if not DEVICE_ID_RE.match(device_id):
+        raise ValueError("device_id 只能包含字母、数字、下划线、点和短横线（1–64 位）。")
+    if token is not None:
+        token = token.strip()
+        if not token or len(token) > 256 or any(ch.isspace() for ch in token):
+            raise ValueError("device token 不能为空，且不能包含空白字符。")
+    init_db(data_dir)
+    conn = _connect(data_dir / "love.sqlite3")
+    try:
+        row = conn.execute(
+            "SELECT id, token, name FROM devices WHERE id = ?", (device_id,)
+        ).fetchone()
+        if row is not None:
+            invite = conn.execute(
+                """
+                SELECT token, label FROM invites
+                WHERE device_id = ? AND revoked = 0
+                ORDER BY created_at ASC, rowid ASC LIMIT 1
+                """,
+                (device_id,),
+            ).fetchone()
+            if invite is None:
+                invite_token = "inv_" + secrets.token_urlsafe(18)
+                invite_label = label or "宝贝"
+                conn.execute(
+                    "INSERT INTO invites (token, device_id, label, revoked, created_at) "
+                    "VALUES (?, ?, ?, 0, ?)",
+                    (invite_token, device_id, invite_label, utc_now()),
+                )
+                conn.commit()
+            else:
+                invite_token = invite["token"]
+                invite_label = invite["label"]
+            return {
+                "created": False,
+                "device_id": device_id,
+                "device_name": row["name"],
+                "device_token": row["token"],
+                "invite_token": invite_token,
+                "invite_label": invite_label,
+                "token_generated": False,
+            }
+
+        now = utc_now()
+        device_token = token or ("dev_" + secrets.token_urlsafe(24))
+        invite_token = "inv_" + secrets.token_urlsafe(18)
+        invite_label = label or "宝贝"
+        device_name = name or "我的工牌"
+        conn.execute(
+            "INSERT INTO devices (id, token, name, created_at) VALUES (?, ?, ?, ?)",
+            (device_id, device_token, device_name, now),
+        )
+        conn.execute(
+            "INSERT INTO invites (token, device_id, label, revoked, created_at) "
+            "VALUES (?, ?, ?, 0, ?)",
+            (invite_token, device_id, invite_label, now),
+        )
+        conn.commit()
+        return {
+            "created": True,
+            "device_id": device_id,
+            "device_name": device_name,
+            "device_token": device_token,
+            "invite_token": invite_token,
+            "invite_label": invite_label,
+            "token_generated": token is None,
+        }
+    finally:
+        conn.close()
+
+
+def render_text_pages(
+    text: str, from_label: str, title: str = ""
+) -> list[tuple[bytes, str]]:
+    """短文走原单页渲染；超过 60 字的长信自动分页，返回 [(frame, page_text), ...]。"""
+    cleaned = validate_long_text(text)
+    clean_title = normalize_title(title)
+    if len(cleaned) <= MAX_TEXT_CHARS:
+        frame, _image = render_message(cleaned, from_label)
+        return [(frame, cleaned)]
+    pages = render_pages(cleaned, from_label, clean_title)
+    return [(page.frame, page.text) for page in pages]
+
+
+def store_rendered_pages(
+    db: sqlite3.Connection,
+    images_dir: Path,
+    *,
+    device_id: str,
+    invite_token: str | None,
+    rendered: list[tuple[bytes, str]],
+    label: str,
+    title: str = "",
+    kind: str = "message",
+    loop: int = 0,
+    created_at: str | None = None,
+    batch_id: str | None = None,
+    commit: bool = True,
+    written_paths: list[Path] | None = None,
+) -> dict:
+    """把已渲染的每一页落盘为 .bin 并写入 messages 表。"""
+    if not rendered:
+        raise RenderError("信里还没有字呢，写一句再寄出吧。")
+    clean_title = normalize_title(title)
+    created_at = created_at or utc_now()
+    batch_id = batch_id or ("bat_" + secrets.token_hex(8))
+    page_count = len(rendered)
+    message_ids = ["msg_" + secrets.token_hex(8) for _ in rendered]
+    images_dir = Path(images_dir)
+    images_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    try:
+        for message_id, (frame, _page_text) in zip(message_ids, rendered):
+            bin_path = images_dir / f"{message_id}.bin"
+            tmp_path = images_dir / f".{message_id}.bin.tmp"
+            tmp_path.write_bytes(frame)
+            os.replace(tmp_path, bin_path)
+            written.append(bin_path)
+            if written_paths is not None:
+                written_paths.append(bin_path)
+        for page_no, (message_id, (_frame, page_text)) in enumerate(
+            zip(message_ids, rendered), 1
+        ):
+            db.execute(
+                """
+                INSERT INTO messages
+                    (id, device_id, invite_token, from_label, text, status, created_at,
+                     shown_at, acked_at, kind, title, page_no, page_count, loop, batch_id)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    message_id,
+                    device_id,
+                    invite_token,
+                    label,
+                    page_text,
+                    created_at,
+                    kind,
+                    clean_title,
+                    page_no,
+                    page_count,
+                    int(bool(loop)),
+                    batch_id,
+                ),
+            )
+        if commit:
+            db.commit()
+    except OSError:
+        if commit:
+            db.rollback()
+        for path in written:
+            path.unlink(missing_ok=True)
+        raise
+    except sqlite3.Error:
+        if commit:
+            db.rollback()
+        if written_paths is None:
+            for path in written:
+                path.unlink(missing_ok=True)
+        raise
+    return {
+        "message_ids": message_ids,
+        "page_count": page_count,
+        "batch_id": batch_id,
+        "created_at": created_at,
+        "image_bytes": len(rendered[0][0]),
+    }
+
+
+def enqueue_message_pages(
+    db: sqlite3.Connection,
+    images_dir: Path,
+    *,
+    device_id: str,
+    invite_token: str | None,
+    text: str,
+    label: str,
+    title: str = "",
+    kind: str = "message",
+    loop: int = 0,
+) -> dict:
+    cleaned = validate_long_text(text)
+    rendered = render_text_pages(cleaned, label, title)
+    return store_rendered_pages(
+        db,
+        images_dir,
+        device_id=device_id,
+        invite_token=invite_token,
+        rendered=rendered,
+        label=label,
+        title=title,
+        kind=kind,
+        loop=loop,
+        commit=True,
+    )
+
+
 def list_devices(data_dir: Path) -> list[dict]:
     init_db(data_dir)
     conn = _connect(data_dir / "love.sqlite3")
@@ -256,7 +487,7 @@ def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
         DATA_DIR=directory,
         DB_PATH=directory / "love.sqlite3",
         IMAGES_DIR=directory / "images",
-        MAX_CONTENT_LENGTH=64 * 1024,
+        MAX_CONTENT_LENGTH=256 * 1024,
         SEED_INFO=None,
     )
     if seed:
@@ -344,15 +575,7 @@ def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
             payload = request.form.to_dict(flat=True)
 
         try:
-            text = normalize_text(payload.get("text", ""))
-            if not text:
-                raise RenderError("信里还没有字呢，写一句再寄出吧。")
-            if len(text) > MAX_TEXT_CHARS:
-                raise RenderError("这封信有点长，先写 60 字以内好吗？")
-            blocked = find_sensitive_word(text)
-            if blocked:
-                raise RenderError("这句话里有些词不太适合寄出，换一种温暖的说法吧。")
-
+            text = validate_long_text(payload.get("text", ""))
             label_raw = payload.get("from_label")
             if label_raw is not None and not isinstance(label_raw, str):
                 raise RenderError("来源标签格式不太对。")
@@ -361,50 +584,64 @@ def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
                 raise RenderError(f"来源标签最多 {MAX_LABEL_CHARS} 个字。")
             label = label_clean or invite["label"] or "宝贝"
 
-            frame, _image = render_message(text, label)
+            title = normalize_title(payload.get("title"))
+            kind_raw = payload.get("kind")
+            if kind_raw is None:
+                kind = "message"
+            elif not isinstance(kind_raw, str):
+                raise RenderError("消息类型格式不太对。")
+            else:
+                kind = kind_raw.strip().lower() or "message"
+                if kind not in VALID_MESSAGE_KINDS:
+                    raise RenderError("消息类型只支持 message、note、daughter。")
+
+            blocked = find_sensitive_word(text)
+            if not blocked and title:
+                blocked = find_sensitive_word(title)
+            if blocked:
+                raise RenderError("这句话里有些词不太适合寄出，换一种温暖的说法吧。")
+        except RenderError as exc:
+            return jsonify(error=str(exc)), 400
+
+        db = get_db()
+        images_dir: Path = current_app.config["IMAGES_DIR"]
+        try:
+            result = enqueue_message_pages(
+                db,
+                images_dir,
+                device_id=invite["device_id"],
+                invite_token=invite_token,
+                text=text,
+                label=label,
+                title=title,
+                kind=kind,
+                loop=0,
+            )
         except RenderError as exc:
             return jsonify(error=str(exc)), 400
         except FontError as exc:
             return jsonify(error=f"服务器字体配置有问题：{exc}"), 500
-
-        message_id = "msg_" + secrets.token_hex(8)
-        created_at = utc_now()
-        images_dir: Path = current_app.config["IMAGES_DIR"]
-        images_dir.mkdir(parents=True, exist_ok=True)
-        bin_path = images_dir / f"{message_id}.bin"
-        tmp_path = images_dir / f".{message_id}.bin.tmp"
-        try:
-            tmp_path.write_bytes(frame)
-            os.replace(tmp_path, bin_path)
         except OSError as exc:
-            tmp_path.unlink(missing_ok=True)
             return jsonify(error=f"保存点阵文件失败：{exc}"), 500
-
-        db = get_db()
-        try:
-            db.execute(
-                """
-                INSERT INTO messages
-                    (id, device_id, invite_token, from_label, text, status, created_at)
-                VALUES (?, ?, ?, ?, ?, 'pending', ?)
-                """,
-                (message_id, invite["device_id"], invite_token, label, text, created_at),
-            )
-            db.commit()
         except sqlite3.Error as exc:
-            db.rollback()
-            bin_path.unlink(missing_ok=True)
             return jsonify(error=f"保存消息失败：{exc}"), 500
 
+        message_id = result["message_ids"][0]
         response = jsonify(
             ok=True,
             message_id=message_id,
+            message_ids=result["message_ids"],
+            page_count=result["page_count"],
+            batch_id=result["batch_id"],
             device_id=invite["device_id"],
             from_label=label,
+            title=title,
+            kind=kind,
+            page_no=1,
             text=text,
             image_url=f"/api/v1/images/{message_id}.bin",
-            image_bytes=len(frame),
-            created_at=created_at,
+            image_bytes=result["image_bytes"],
+            created_at=result["created_at"],
         )
         response.status_code = 201
         return no_store(response)
@@ -414,23 +651,45 @@ def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
         device, error = authenticate_device(device_id)
         if error is not None:
             return error
-        row = get_db().execute(
-            """
-            SELECT id, from_label, text, created_at
+        db = get_db()
+        next_sql = """
+            SELECT id, from_label, text, created_at, kind, title,
+                   page_no, page_count, loop
             FROM messages
             WHERE device_id = ? AND status = 'pending'
             ORDER BY created_at ASC, rowid ASC
             LIMIT 1
-            """,
-            (device["id"],),
-        ).fetchone()
+            """
+        row = db.execute(next_sql, (device["id"],)).fetchone()
+        if row is None:
+            # 循环队列：没有 pending 时，把本设备所有 loop=1 且已 ack 的消息
+            # 重置为 pending（清空 ack），让女儿的信读完自动回到第一封。
+            try:
+                cursor = db.execute(
+                    """
+                    UPDATE messages
+                    SET status = 'pending', shown_at = NULL, acked_at = NULL
+                    WHERE device_id = ? AND loop = 1 AND status = 'acked'
+                    """,
+                    (device["id"],),
+                )
+                db.commit()
+            except sqlite3.Error as exc:
+                db.rollback()
+                return jsonify(error=f"读取消息失败：{exc}"), 500
+            if cursor.rowcount:
+                row = db.execute(next_sql, (device["id"],)).fetchone()
         if row is None:
             return "", 204, {"Cache-Control": "no-store"}
 
         response = jsonify(
             message_id=row["id"],
-            kind="partner",
+            kind=row["kind"] or "message",
             from_label=row["from_label"],
+            title=row["title"] or "",
+            page_no=row["page_no"] or 1,
+            page_count=row["page_count"] or 1,
+            loop=bool(row["loop"]),
             text=row["text"],
             created_at=row["created_at"],
             image_url=f"/api/v1/images/{row['id']}.bin",
