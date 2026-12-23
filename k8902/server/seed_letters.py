@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""把本机私有的「给女儿的信」JSON 分页入队到 K8902 设备。
+"""可选通用工具：把本机私有的批量信件 JSON 分页入队到 K8902 设备（默认流程不导入历史信）。
 
 用法：
-    python3 seed_letters.py --json data/daughter_letters.json \
-        --device 860000000000001 --name 女儿工牌 --label 爸爸
-    python3 seed_letters.py --json data/daughter_letters.json --device TESTIMEI \
+    python3 seed_letters.py --json letters.json \
+        --device 860000000000001 --name 我的工牌 --label 家人
+    python3 seed_letters.py --json letters.json --device TESTIMEI \
         --token dev_test --data-dir /tmp/love-data
 
 说明：
@@ -180,9 +180,9 @@ def seed_letters(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="把「给女儿的信」JSON 分页导入 K8902 服务端（kind=daughter, loop=1）"
+        description="可选通用工具：把批量信件 JSON 分页导入 K8902 服务端（kind=daughter, loop=1）"
     )
-    parser.add_argument("--json", required=True, help="daughter_letters.json 路径")
+    parser.add_argument("--json", required=True, help="信件 JSON 路径")
     parser.add_argument("--device", required=True, help="设备 IMEI / device_id")
     parser.add_argument("--name", default="女儿工牌", help="设备名称（默认：女儿工牌）")
     parser.add_argument(
@@ -224,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
     info = summary["device"]
     base_url = summary["base_url"].rstrip("/")
     print("=" * 64)
-    print("「来自爱的信」给女儿的信 · 导入完成（本机私有数据，请勿提交 git）")
+    print("「来自爱的信」批量信件 · 导入完成（本机私有数据，请勿提交 git）")
     print(f"  数据目录:      {summary['data_dir']}")
     if info["created"]:
         print(f"  已创建设备:    {info['device_id']}（{info['device_name']}）")

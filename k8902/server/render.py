@@ -160,26 +160,33 @@ BODY_SIZE_STEP = 2
 PUNCT_LAYOUT_MIN_SIZE = 32
 LINE_HEIGHT_RATIO = 1.55
 
-# 长信分页版式：正文 20px、每页约 15 行 / 220–280 字，缩小左右边距提高信息密度，
-# 同时保留页眉标题、页脚页码与底部水墨装饰，避免墨水屏全刷一页 30 秒时翻太多次。
-LONG_BODY_MARGIN_X = 30
-LONG_BODY_MAX_WIDTH = DESIGN_WIDTH - 2 * LONG_BODY_MARGIN_X  # 420
-LONG_BODY_FONT_SIZE = 20
-LONG_LINE_HEIGHT = 27
-LONG_BODY_TOP = 128
-LONG_BODY_BOTTOM = 548
-LONG_BODY_MAX_HEIGHT = LONG_BODY_BOTTOM - LONG_BODY_TOP  # 420
-LONG_MAX_LINES = 15
+# 来信/长信版式：大字、干净、收缩背景装饰。
+# 基础字号 32px（自适应 30–48px），左右边距 28px，一页最多约 150 字。
+ONE_PAGE_MAX_CHARS = 150
+LETTER_MAX_CHARS = ONE_PAGE_MAX_CHARS
+LONG_BODY_MARGIN_X = 28
+LONG_BODY_MAX_WIDTH = DESIGN_WIDTH - 2 * LONG_BODY_MARGIN_X  # 424
+LETTER_BASE_FONT_SIZE = 32
+LETTER_MIN_FONT_SIZE = 30
+LETTER_MAX_FONT_SIZE = 48
+LETTER_LINE_HEIGHT_RATIO = 1.45
+LONG_BODY_FONT_SIZE = LETTER_BASE_FONT_SIZE
+LONG_LINE_HEIGHT = round(LETTER_BASE_FONT_SIZE * LETTER_LINE_HEIGHT_RATIO)  # 46
+LONG_BODY_TOP = 88
+LONG_BODY_BOTTOM = 652
+LONG_BODY_MAX_HEIGHT = LONG_BODY_BOTTOM - LONG_BODY_TOP  # 564
+LONG_MAX_LINES = 12
 LONG_PARAGRAPH_GAP = 1
-LONG_HEADER_FROM_Y = 38
-LONG_HEADER_FROM_FONT_SIZE = 15
-LONG_HEADER_SEAL_SIZE = 18
-LONG_TITLE_Y = 78
-LONG_TITLE_MAX_SIZE = 22
-LONG_TITLE_MIN_SIZE = 15
+LONG_HEADER_FROM_Y = 22
+LONG_HEADER_FROM_FONT_SIZE = 14
+LONG_HEADER_SEAL_SIZE = 16
+LONG_TITLE_Y = 46
+LONG_TITLE_MAX_SIZE = 20
+LONG_TITLE_MIN_SIZE = 14
 LONG_FOOTER_TEXT_SIZE = 14
-LONG_FOOTER_PAGE_SIZE = 23
-LONG_FOOTER_MARGIN_X = 36
+LONG_FOOTER_PAGE_SIZE = 22
+LONG_FOOTER_MARGIN_X = 28
+LONG_FOOTER_CENTER_Y = 686
 
 # 水墨装饰区域
 MOUNTAIN_TOP = 552
@@ -231,6 +238,7 @@ _face_index_cache: dict[str, int] = {}
 _resolved_font_path_cache: dict[str, Path] = {}
 _rgb_index_cache: dict[int, int] = {}
 _wash_cache: dict[str, object] = {}
+_letter_wash_cache: dict[str, object] = {}
 
 # 8×8 Bayer 有序点阵阈值（用于远山淡墨疏密）
 _BAYER8 = (
@@ -772,7 +780,7 @@ def layout_body(text: object) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 长信排版：小字号均衡断行 + 按行均衡分页（每页一屏）
+# 来信排版：大字号自适应（30–48px）+ 均衡断行/分页（每页一屏）
 # ---------------------------------------------------------------------------
 @dataclass
 class LongPageLayout:
@@ -782,6 +790,8 @@ class LongPageLayout:
     new_paragraph: list[bool]
     text: str
     char_count: int
+    font_size: int = LETTER_BASE_FONT_SIZE
+    line_height: int = LONG_LINE_HEIGHT
 
 
 @dataclass
@@ -793,6 +803,8 @@ class RenderedPage:
     text: str
     lines: list[str]
     char_count: int
+    font_size: int = LETTER_BASE_FONT_SIZE
+    line_height: int = LONG_LINE_HEIGHT
 
 
 def _wrap_paragraph_long(
@@ -888,31 +900,132 @@ def _wrap_paragraph_long(
     return lines
 
 
+def _letter_line_height(font_size: int) -> int:
+    return max(1, round(font_size * LETTER_LINE_HEIGHT_RATIO))
+
+
+def _wrap_letter_entries(
+    paragraphs: list[str],
+    font: ImageFont.FreeTypeFont,
+    max_width: float,
+) -> list[tuple[str, int]]:
+    entries: list[tuple[str, int]] = []
+    for para_index, paragraph in enumerate(paragraphs):
+        for line in _wrap_paragraph_long(paragraph, font, max_width):
+            entries.append((line, para_index))
+    return entries
+
+
+def _letter_entries_height(
+    entries: list[tuple[str, int]], line_height: int, gap: int
+) -> int:
+    if not entries:
+        return 0
+    transitions = sum(
+        1
+        for idx in range(1, len(entries))
+        if entries[idx][1] != entries[idx - 1][1]
+    )
+    return len(entries) * line_height + transitions * gap
+
+
+def _max_lines_for_font(font_size: int) -> int:
+    line_height = _letter_line_height(font_size)
+    gap = LONG_PARAGRAPH_GAP
+    lines = 1
+    while lines * line_height + max(0, lines - 1) * gap <= LONG_BODY_MAX_HEIGHT:
+        lines += 1
+    return max(1, lines - 1)
+
+
+def _build_letter_page(
+    chunk: list[tuple[str, int]],
+    *,
+    page_no: int,
+    page_count: int,
+    font_size: int,
+    line_height: int,
+) -> LongPageLayout:
+    lines: list[str] = []
+    new_paragraph: list[bool] = []
+    for offset, (line, para_index) in enumerate(chunk):
+        lines.append(line)
+        if offset == 0:
+            new_paragraph.append(False)
+        else:
+            new_paragraph.append(para_index != chunk[offset - 1][1])
+
+    parts: list[str] = []
+    current: list[str] = []
+    previous_para: int | None = None
+    for line, para_index in chunk:
+        if previous_para is not None and para_index != previous_para:
+            parts.append("".join(current))
+            current = []
+        current.append(line)
+        previous_para = para_index
+    if current:
+        parts.append("".join(current))
+    return LongPageLayout(
+        page_no=page_no,
+        page_count=page_count,
+        lines=lines,
+        new_paragraph=new_paragraph,
+        text="\n".join(parts),
+        char_count=sum(len(line) for line in lines),
+        font_size=font_size,
+        line_height=line_height,
+    )
+
+
 def layout_long_pages(
     text: object,
     from_label: object = "宝贝",
     title: object = "",
 ) -> list[LongPageLayout]:
-    """把长信切成一页页排版结果（每页约 220–280 字 / 最多 15 行）。"""
+    """把来信排版成一页或多页：单页自动放大字号，超过一页用 32px 大字均衡分页。"""
     cleaned = validate_long_text(text)
     normalize_label(from_label)
     normalize_title(title)
 
-    font = get_font(LONG_BODY_FONT_SIZE, "body")
     max_width = LONG_BODY_MAX_WIDTH * SUPERSAMPLE
     paragraphs = [p.strip() for p in cleaned.split("\n") if p.strip()]
     if not paragraphs:
         paragraphs = [cleaned.strip()]
 
-    entries: list[tuple[str, int]] = []
-    for para_index, paragraph in enumerate(paragraphs):
-        for line in _wrap_paragraph_long(paragraph, font, max_width):
-            entries.append((line, para_index))
+    # 一页内能放下：从最大字号往下找，找到能装下的最大字号（30–48px）。
+    if len(cleaned) <= ONE_PAGE_MAX_CHARS:
+        for size in range(LETTER_MAX_FONT_SIZE, LETTER_MIN_FONT_SIZE - 1, -1):
+            font = get_font(size, "body")
+            entries = _wrap_letter_entries(paragraphs, font, max_width)
+            if not entries:
+                continue
+            line_height = _letter_line_height(size)
+            if (
+                _letter_entries_height(entries, line_height, LONG_PARAGRAPH_GAP)
+                <= LONG_BODY_MAX_HEIGHT
+            ):
+                page = _build_letter_page(
+                    entries,
+                    page_no=1,
+                    page_count=1,
+                    font_size=size,
+                    line_height=line_height,
+                )
+                page.text = cleaned
+                return [page]
+
+    # 超过一页（或极端分段无法单页放下）：基础大字号 32px，按行均衡分页。
+    size = LETTER_BASE_FONT_SIZE
+    font = get_font(size, "body")
+    line_height = _letter_line_height(size)
+    entries = _wrap_letter_entries(paragraphs, font, max_width)
     if not entries:
         entries = [(cleaned.strip(), 0)]
 
     total_lines = len(entries)
-    page_count = max(1, math.ceil(total_lines / LONG_MAX_LINES))
+    max_lines = max(1, _max_lines_for_font(size))
+    page_count = max(1, math.ceil(total_lines / max_lines))
     pages: list[LongPageLayout] = []
     cursor = 0
     for page_index in range(page_count):
@@ -920,39 +1033,18 @@ def layout_long_pages(
         remaining_lines = total_lines - cursor
         take = math.ceil(remaining_lines / remaining_pages)
         chunk = entries[cursor : cursor + take]
-
-        lines: list[str] = []
-        new_paragraph: list[bool] = []
-        for offset, (line, para_index) in enumerate(chunk):
-            lines.append(line)
-            if offset == 0:
-                new_paragraph.append(False)
-            else:
-                new_paragraph.append(para_index != chunk[offset - 1][1])
-
-        parts: list[str] = []
-        current: list[str] = []
-        previous_para: int | None = None
-        for line, para_index in chunk:
-            if previous_para is not None and para_index != previous_para:
-                parts.append("".join(current))
-                current = []
-            current.append(line)
-            previous_para = para_index
-        if current:
-            parts.append("".join(current))
-
         pages.append(
-            LongPageLayout(
+            _build_letter_page(
+                chunk,
                 page_no=page_index + 1,
                 page_count=page_count,
-                lines=lines,
-                new_paragraph=new_paragraph,
-                text="\n".join(parts),
-                char_count=sum(len(line) for line in lines),
+                font_size=size,
+                line_height=line_height,
             )
         )
         cursor += take
+    if len(pages) == 1:
+        pages[0].text = cleaned
     return pages
 
 
@@ -1089,6 +1181,63 @@ def _get_wash_layers() -> tuple[Image.Image, Image.Image]:
     plate.putpalette(_palette_bytes())
     _wash_cache["preview2x"] = preview_2x
     _wash_cache["plate"] = plate
+    return preview_2x, plate
+
+
+def _letter_wash_density(x: float, y: float) -> float:
+    """大字信笺的极淡角落远山：只在底部边缘，不占正文区域。"""
+    if y < 698:
+        return 0.0
+    ridge = (
+        708
+        - 4 * math.exp(-(((x - 60) / 60) ** 2))
+        - 4 * math.exp(-(((x - 425) / 55) ** 2))
+        + 0.7 * math.sin(x / 22)
+    )
+    if y < ridge:
+        return 0.0
+    fade = max(0.0, 1.0 - (y - ridge) / 14.0)
+    if fade <= 0:
+        return 0.0
+    return 0.18 * (0.55 + 0.45 * fade) * fade
+
+
+def _get_letter_wash_layers() -> tuple[Image.Image, Image.Image]:
+    """构建并缓存大字信笺的极淡背景层（预览 2× 与点阵底图）。"""
+    cached_preview = _letter_wash_cache.get("preview2x")
+    cached_plate = _letter_wash_cache.get("plate")
+    if isinstance(cached_preview, Image.Image) and isinstance(cached_plate, Image.Image):
+        return cached_preview, cached_plate
+
+    width, height = DESIGN_WIDTH, DESIGN_HEIGHT
+    paper = PAPER_RGB
+    ink = INK_RGB
+    preview_bytes = bytearray(bytes(paper) * width * height)
+    plate_bytes = bytearray([WHITE_INDEX]) * (width * height)
+    for y in range(698, height):
+        row_offset = y * width
+        for x in range(width):
+            density = _letter_wash_density(x, y)
+            if density <= 0.001:
+                continue
+            p = row_offset + x
+            alpha = min(0.30, density * 0.72)
+            o = p * 3
+            preview_bytes[o] = round(paper[0] * (1 - alpha) + ink[0] * alpha)
+            preview_bytes[o + 1] = round(paper[1] * (1 - alpha) + ink[1] * alpha)
+            preview_bytes[o + 2] = round(paper[2] * (1 - alpha) + ink[2] * alpha)
+            threshold = (_BAYER8[y & 7][x & 7] + 0.5) / 64.0
+            if density > threshold:
+                plate_bytes[p] = INK_INDEX
+
+    preview_small = Image.frombytes("RGB", (width, height), bytes(preview_bytes))
+    preview_2x = preview_small.resize(
+        (CANVAS_WIDTH, CANVAS_HEIGHT), Image.Resampling.BICUBIC
+    )
+    plate = Image.frombytes("P", (width, height), bytes(plate_bytes))
+    plate.putpalette(_palette_bytes())
+    _letter_wash_cache["preview2x"] = preview_2x
+    _letter_wash_cache["plate"] = plate
     return preview_2x, plate
 
 
@@ -1388,7 +1537,7 @@ def _draw_long_header(
         )
         y = LONG_TITLE_Y * SUPERSAMPLE
         center_x = DESIGN_WIDTH * SUPERSAMPLE / 2
-        line_step = round(title_size * 1.28) * SUPERSAMPLE
+        line_step = round(title_size * 1.15) * SUPERSAMPLE
         for line in lines:
             draw.text(
                 (center_x, y),
@@ -1401,13 +1550,24 @@ def _draw_long_header(
 
 
 def _draw_long_body(draw: ImageDraw.ImageDraw, layout: LongPageLayout) -> None:
-    font = get_font(LONG_BODY_FONT_SIZE, "body")
-    line_height_s = LONG_LINE_HEIGHT * SUPERSAMPLE
-    y = LONG_BODY_TOP * SUPERSAMPLE + line_height_s / 2
+    font = get_font(layout.font_size, "body")
+    line_height_s = layout.line_height * SUPERSAMPLE
+    gap_s = LONG_PARAGRAPH_GAP * SUPERSAMPLE
+    transitions = sum(
+        1
+        for idx in range(1, len(layout.lines))
+        if layout.new_paragraph[idx]
+    )
+    total_s = len(layout.lines) * line_height_s + transitions * gap_s
+    y = (
+        LONG_BODY_TOP * SUPERSAMPLE
+        + (LONG_BODY_MAX_HEIGHT * SUPERSAMPLE - total_s) / 2
+        + line_height_s / 2
+    )
     center_x = DESIGN_WIDTH * SUPERSAMPLE / 2
     for index, line in enumerate(layout.lines):
         if index > 0 and layout.new_paragraph[index]:
-            y += LONG_PARAGRAPH_GAP * SUPERSAMPLE
+            y += gap_s
         if line:
             draw.text(
                 (center_x, y),
@@ -1425,12 +1585,12 @@ def _draw_long_footer(
     """长信页脚：左侧「来自爱的信 · letters-from-love」+ 小印，右侧清晰页码 1/N。"""
     font = get_font(LONG_FOOTER_TEXT_SIZE, "footer")
     footer_text = "来自爱的信 · letters-from-love"
-    center_y = FOOTER_CENTER_Y * SUPERSAMPLE
+    center_y = LONG_FOOTER_CENTER_Y * SUPERSAMPLE
     left = LONG_FOOTER_MARGIN_X * SUPERSAMPLE
     text_width = font.getlength(footer_text)
     draw.text((left, center_y), footer_text, font=font, fill=INK_RGB, anchor="lm")
 
-    seal_size = 15 * SUPERSAMPLE
+    seal_size = 14 * SUPERSAMPLE
     gap = 6 * SUPERSAMPLE
     _draw_seal(
         draw,
@@ -1451,6 +1611,49 @@ def _draw_long_footer(
     )
 
 
+def _draw_letter_decorations(draw: ImageDraw.ImageDraw) -> None:
+    """大字信笺的角落小装饰：底部两角极小竹叶 + 淡青水纹，不占正文区。"""
+    _draw_curve(draw, (26, 719), (34, 712), (43, 704), 1.2, INK_RGB)
+    _draw_curve(draw, (34, 714), (43, 713), (52, 709), 0.9, INK_RGB)
+    tiny_leaves = (
+        ((40, 705), 11, 2.2, -42, INK_RGB),
+        ((41, 704), 10, 2.0, -6, GREEN_RGB),
+        ((50, 709), 9, 1.8, -18, GREEN_RGB),
+        ((34, 714), 10, 2.0, -72, INK_RGB),
+        ((36, 715), 9, 1.8, 22, GREEN_RGB),
+    )
+    for base, length, width, angle, color in tiny_leaves:
+        poly = [
+            (x * SUPERSAMPLE, y * SUPERSAMPLE)
+            for x, y in _leaf_polygon(base, length, width, angle)
+        ]
+        draw.polygon(poly, fill=color)
+
+    tiny_ripples = (
+        (711, 122, 250, 0.8, 20, 11, 8, BLUE_RGB, 0.9),
+        (715, 70, 190, 0.7, 18, 9, 8, INK_RGB, 0.8),
+        (716, 236, 350, 0.7, 18, 9, 8, BLUE_RGB, 0.9),
+    )
+    for y0, xs, xe, amp, period, dash, gap, color, width in tiny_ripples:
+        x = float(xs)
+        while x < xe:
+            seg_end = min(x + dash, float(xe))
+            pts = []
+            sample = x
+            while sample <= seg_end:
+                yy = y0 + amp * math.sin((sample - xs) / period * 2 * math.pi)
+                pts.append((sample * SUPERSAMPLE, yy * SUPERSAMPLE))
+                sample += 1.5
+            if len(pts) >= 2:
+                draw.line(
+                    pts,
+                    fill=color,
+                    width=max(1, round(width * SUPERSAMPLE)),
+                    joint="curve",
+                )
+            x += dash + gap
+
+
 def _draw_long_crisp(
     draw: ImageDraw.ImageDraw,
     label: str,
@@ -1460,8 +1663,7 @@ def _draw_long_crisp(
     _draw_long_header(draw, label, title, layout.page_no == 1)
     _draw_long_body(draw, layout)
     _draw_long_footer(draw, layout.page_no, layout.page_count)
-    _draw_bamboo(draw)
-    _draw_water_ripples(draw)
+    _draw_letter_decorations(draw)
 
 
 # ---------------------------------------------------------------------------
@@ -1537,10 +1739,16 @@ def quantize_image(image: Image.Image) -> Image.Image:
 # 版式渲染：预览（平滑灰阶水墨）与点阵（6 色索引）
 # ---------------------------------------------------------------------------
 def _compose_layers_from_draw(
-    draw_fn, *, include_preview: bool
+    draw_fn,
+    *,
+    include_preview: bool,
+    wash_layers: tuple[Image.Image, Image.Image] | None = None,
 ) -> tuple[Image.Image, Image.Image | None]:
     """把清晰元素绘制函数合成到水墨底层上，返回 (点阵图, 预览图或 None)。"""
-    wash_preview_2x, wash_plate = _get_wash_layers()
+    if wash_layers is None:
+        wash_preview_2x, wash_plate = _get_wash_layers()
+    else:
+        wash_preview_2x, wash_plate = wash_layers
 
     # 平滑预览：以 2× 淡墨底层为底，叠加清晰文字/印章/竹叶/水纹，再 LANCZOS 缩小
     preview = None
@@ -1733,14 +1941,16 @@ def render_pages(
     *,
     previews: bool = False,
 ) -> list[RenderedPage]:
-    """把长信自动分页渲染成多屏，每页返回 172800 字节 6 色帧。
+    """把来信渲染成一页或多页大字信笺，每页返回 172800 字节 6 色帧。
 
+    一页能放下的信自动放大字号（30–48px）；超过一页的按 32px 大字均衡分页。
     默认不生成平滑预览图以加快批量导入；需要样张时传 previews=True。
     """
     cleaned = validate_long_text(text)
     label = normalize_label(from_label)
     clean_title = normalize_title(title)
     layouts = layout_long_pages(cleaned, label, clean_title)
+    letter_wash = _get_letter_wash_layers()
     pages: list[RenderedPage] = []
     for layout in layouts:
         plate, preview = _compose_layers_from_draw(
@@ -1748,6 +1958,7 @@ def render_pages(
                 draw, label, clean_title, layout
             ),
             include_preview=previews,
+            wash_layers=letter_wash,
         )
         frame = image_to_frame(plate)
         pages.append(
@@ -1759,6 +1970,8 @@ def render_pages(
                 text=layout.text,
                 lines=list(layout.lines),
                 char_count=layout.char_count,
+                font_size=layout.font_size,
+                line_height=layout.line_height,
             )
         )
     return pages
@@ -1875,6 +2088,34 @@ def _run_selftest() -> int:
             pass
         else:
             raise RenderError("非法旋转角度未被拦截")
+
+        short_letter = render_pages("记得喝水，今天也要好好吃饭。", "宝贝", "一页信笺")
+        if len(short_letter) != 1 or short_letter[0].font_size < 40:
+            raise RenderError(
+                f"短文单页大字号异常：{[(p.page_count, p.font_size) for p in short_letter]}"
+            )
+        validate_frame(short_letter[0].frame)
+        base_sentence = "今天也要好好吃饭，记得早点睡觉，周末一起去公园散步。"
+        weather = "天气好的时候，可以看看窗外的树和天上的云。"
+        max_one_page_text = (base_sentence + weather * 10)[:ONE_PAGE_MAX_CHARS]
+        max_one_page = render_pages(max_one_page_text, "爸爸", "一页信笺")
+        if len(max_one_page) != 1 or not (
+            LETTER_MIN_FONT_SIZE <= max_one_page[0].font_size <= LETTER_BASE_FONT_SIZE + 2
+        ):
+            raise RenderError(
+                f"一页上限排版异常：{len(max_one_page)} 页，"
+                f"字号 {[p.font_size for p in max_one_page]}"
+            )
+        validate_frame(max_one_page[0].frame)
+        split_letter = render_pages(max_one_page_text + max_one_page_text, "爸爸", "长信")
+        if len(split_letter) < 2 or any(
+            p.font_size != LETTER_BASE_FONT_SIZE for p in split_letter
+        ):
+            raise RenderError(
+                f"超一页分页字号异常：{[(p.page_count, p.font_size) for p in split_letter]}"
+            )
+        for page in split_letter:
+            validate_frame(page.frame)
 
         frame, _ = render_message("记得喝水", "宝贝")
         stats = validate_frame(frame)

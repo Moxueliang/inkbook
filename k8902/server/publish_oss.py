@@ -166,11 +166,16 @@ def publish_device(
     *,
     config: dict | None = None,
     expires_days: int = DEFAULT_EXPIRES_DAYS,
+    include_loop: bool = False,
     prefix: str | None = None,
     env_file: str | None = None,
     logger: logging.Logger | None = None,
 ) -> dict:
-    """把设备队列发布到 OSS outbox，返回 manifest 与预签名 MANIFEST_URL。"""
+    """把设备的新来信队列发布到 OSS outbox。
+
+    默认只发布 loop=0 的新信（Flash inbox/新投递），manifest.loop 默认为空；
+    如显式传 include_loop=True 才把 DB 中 loop=1 的循环队列也发布进去。
+    """
     log = logger or LOGGER
     from app import _connect, init_db, utc_now
 
@@ -211,7 +216,11 @@ def publish_device(
             "loop, batch_id, created_at FROM messages "
             "WHERE device_id = ? AND loop = ? ORDER BY created_at ASC, rowid ASC"
         )
-        loop_rows = conn.execute(base_select, (device_id, 1)).fetchall()
+        loop_rows = (
+            conn.execute(base_select, (device_id, 1)).fetchall()
+            if include_loop
+            else []
+        )
         inbox_rows = conn.execute(base_select, (device_id, 0)).fetchall()
 
         page_uploads: list[tuple[str, bytes]] = []
@@ -329,6 +338,7 @@ def publish_device(
             "inbox_kept_notes": len(selected_batches),
             "inbox_trimmed_pages": len(inbox_records) - len(inbox_items),
             "expires_days": days,
+            "include_loop": bool(include_loop),
         }
     finally:
         conn.close()
@@ -355,6 +365,11 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_EXPIRES_DAYS,
         help="预签名 URL 有效期天数（默认 3650 天，约 10 年）",
     )
+    parser.add_argument(
+        "--include-loop",
+        action="store_true",
+        help="可选：把 DB 中 loop=1 的历史循环信也发布到 manifest.loop（默认不发布，loop 为空）",
+    )
     args = parser.parse_args(argv)
 
     overrides = {"prefix": args.prefix} if args.prefix is not None else None
@@ -368,6 +383,7 @@ def main(argv: list[str] | None = None) -> int:
             args.device,
             config=config,
             expires_days=args.expires_days,
+            include_loop=args.include_loop,
         )
     except (OssError, ValueError, OSError, sqlite3.Error) as exc:
         print(f"发布失败：{exc}", file=sys.stderr)

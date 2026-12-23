@@ -35,11 +35,15 @@ from flask import (
 from render import (
     FRAME_BYTES,
     FontError,
+    LETTER_BASE_FONT_SIZE,
+    LETTER_MAX_FONT_SIZE,
+    LETTER_MIN_FONT_SIZE,
     MAX_LABEL_CHARS,
-    MAX_TEXT_CHARS,
+    MAX_LONG_TEXT_CHARS,
+    MAX_TITLE_CHARS,
+    ONE_PAGE_MAX_CHARS,
     RenderError,
     normalize_title,
-    render_message,
     render_pages,
     validate_long_text,
 )
@@ -333,12 +337,9 @@ def ensure_device(
 def render_text_pages(
     text: str, from_label: str, title: str = ""
 ) -> list[tuple[bytes, str]]:
-    """短文走原单页渲染；超过 60 字的长信自动分页，返回 [(frame, page_text), ...]。"""
+    """从来信渲染一页或多页大字信笺，返回 [(frame, page_text), ...]。"""
     cleaned = validate_long_text(text)
     clean_title = normalize_title(title)
-    if len(cleaned) <= MAX_TEXT_CHARS:
-        frame, _image = render_message(cleaned, from_label)
-        return [(frame, cleaned)]
     pages = render_pages(cleaned, from_label, clean_title)
     return [(page.frame, page.text) for page in pages]
 
@@ -559,6 +560,20 @@ def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
     def healthz():
         return jsonify(ok=True, frame_bytes=FRAME_BYTES)
 
+    @app.get("/api/v1/capabilities")
+    def capabilities():
+        response = jsonify(
+            one_page_max_chars=ONE_PAGE_MAX_CHARS,
+            letter_max_chars=ONE_PAGE_MAX_CHARS,
+            max_text_chars=MAX_LONG_TEXT_CHARS,
+            max_title_chars=MAX_TITLE_CHARS,
+            letter_base_font_size=LETTER_BASE_FONT_SIZE,
+            letter_min_font_size=LETTER_MIN_FONT_SIZE,
+            letter_max_font_size=LETTER_MAX_FONT_SIZE,
+            frame_bytes=FRAME_BYTES,
+        )
+        return no_store(response)
+
     @app.get("/send/<invite_token>")
     def send_page(invite_token: str):
         invite = lookup_invite(invite_token)
@@ -571,6 +586,8 @@ def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
                     invite_token=invite_token,
                     invite_label="宝贝",
                     device_name="TA",
+                    one_page_max_chars=ONE_PAGE_MAX_CHARS,
+                    max_title_chars=MAX_TITLE_CHARS,
                 ),
                 404,
             )
@@ -581,6 +598,8 @@ def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
             invite_token=invite_token,
             invite_label=invite["label"] or "宝贝",
             device_name=invite["device_name"] or "TA",
+            one_page_max_chars=ONE_PAGE_MAX_CHARS,
+            max_title_chars=MAX_TITLE_CHARS,
         )
 
     @app.post("/api/v1/invites/<invite_token>/messages")
@@ -595,6 +614,11 @@ def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
 
         try:
             text = validate_long_text(payload.get("text", ""))
+            if len(text) > ONE_PAGE_MAX_CHARS:
+                raise RenderError(
+                    f"一页最多约 {ONE_PAGE_MAX_CHARS} 字，"
+                    f"请精简到 {ONE_PAGE_MAX_CHARS} 字以内再寄出。"
+                )
             label_raw = payload.get("from_label")
             if label_raw is not None and not isinstance(label_raw, str):
                 raise RenderError("来源标签格式不太对。")

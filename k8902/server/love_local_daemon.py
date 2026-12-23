@@ -81,6 +81,7 @@ def run_once(
     prefix: str | None = None,
     env_file: str | None = None,
     expires_days: int = DEFAULT_EXPIRES_DAYS,
+    include_loop: bool = False,
     logger: logging.Logger | None = None,
 ) -> dict:
     """执行一轮 sync -> publish，返回结果摘要（不抛出 OSS 异常）。"""
@@ -122,6 +123,7 @@ def run_once(
             device_id,
             config=config,
             expires_days=expires_days,
+            include_loop=include_loop,
             logger=log,
         )
     except Exception as exc:
@@ -183,6 +185,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="只执行一轮 sync -> publish 后退出（适合 cron/测试）",
     )
+    parser.add_argument(
+        "--include-loop",
+        action="store_true",
+        help="可选：把 DB 中 loop=1 的历史循环信也发布到 manifest.loop（默认不发布，只推新信）",
+    )
     args = parser.parse_args(argv)
     if args.interval <= 0:
         parser.error("--interval 必须大于 0")
@@ -209,6 +216,7 @@ def main(argv: list[str] | None = None) -> int:
                     prefix=args.prefix,
                     env_file=args.env_file,
                     expires_days=args.expires_days,
+                    include_loop=args.include_loop,
                 )
             except Exception as exc:  # 守护进程不因单轮异常退出
                 result = {

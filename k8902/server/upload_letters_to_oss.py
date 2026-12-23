@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把本机私有的 daughter_letters.json 上传到 Flash 兼容的 OSS 收件箱。
+"""可选通用工具：把本机私有的批量信件 JSON 上传到 Flash 兼容的 OSS 收件箱。
 
 上传路径与 oss_inbox.py 约定一致：
     <prefix>/love/devices/<device_id>/inbox/<timestamp>-<id>.json
@@ -113,13 +113,13 @@ def upload_letters(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="把 daughter_letters.json 上传到 Flash 兼容的 OSS 收件箱"
+        description="把批量信件 JSON 上传到 Flash 兼容的 OSS 收件箱"
     )
     parser.add_argument("--device", required=True, help="目标设备 IMEI / device_id")
     parser.add_argument(
         "--json",
-        default=str(SERVER_DIR / "data" / "daughter_letters.json"),
-        help="信件 JSON 路径（默认 data/daughter_letters.json）",
+        default=str(SERVER_DIR / "data" / "letters.json"),
+        help="信件 JSON 路径（默认 data/letters.json）",
     )
     parser.add_argument("--prefix", default=None, help="覆盖 OSS prefix（默认 flash）")
     parser.add_argument("--dry-run", action="store_true", help="只打印上传 key，不实际上传")

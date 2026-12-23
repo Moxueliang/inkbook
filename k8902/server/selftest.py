@@ -68,12 +68,16 @@ from render import (  # noqa: E402
     DESIGN_WIDTH,
     FRAME_BYTES,
     FontError,
+    LETTER_BASE_FONT_SIZE,
+    LETTER_MAX_FONT_SIZE,
+    LETTER_MIN_FONT_SIZE,
     LONG_BODY_BOTTOM,
     LONG_BODY_TOP,
     LONG_MAX_LINES,
     MAX_LONG_TEXT_CHARS,
     MAX_TEXT_CHARS,
     MAX_TITLE_CHARS,
+    ONE_PAGE_MAX_CHARS,
     PALETTE_RGB,
     RED_INDEX,
     GREEN_INDEX,
@@ -538,25 +542,25 @@ def check_render(write_samples: bool, shell_base: Path | None) -> list[str]:
         raise AssertionError("非法旋转角度未被拦截")
 
     # 长信自动分页渲染：多页、每页 172800 字节、合法 6 色、标题/页脚页码/正文不越界
-    long_title = "给子童的信 · 冬天、杂志和周末"
+    long_title = "给宝贝的信 · 周末小记"
     long_sample_text = (
-        "子童，周末快乐！今天给你写三个小故事，聊聊冬天、杂志和周末。\n\n"
-        "这两天气温降下来了，爸爸在广州也觉得好冷。一想到你睡觉爱翻来覆去，就担心你没盖好被子会冻着。"
-        "我刚下单给你买了一件 170 码的黑色羽绒服和几双厚袜子，希望它能陪你暖暖和和地过完这个冬天。\n\n"
-        "再教你一个防漏风小绝招：睡前先把夏天的薄被放在枕头上，折好盖住肩膀，再盖上冬天的厚被。"
-        "这样就算你在睡梦里打滚，冷风也没法从肩膀缝隙钻进被窝啦。\n\n"
-        "这周老师给我看，你想订两本杂志，一共 180 块钱。爱看书是一个好习惯，我很支持。"
-        "我们没把这笔钱拿去买甜饮料，而是订了杂志，这是一个超级棒的投资。"
-        "读杂志能认识更多新字新词，还能看到你喜欢的美食和卡通人物。\n\n"
-        "周末是从周三的期盼里长出来的。安静地写下当下的心情，给家人打电话、写信、寄东西，"
-        "去痛痛快快地爬山、跑步、晒太阳，再试试好玩的新工具。等下次见面的时候，"
-        "爸爸想和你一起去公园散步，一起看看树叶和天空，再一起吃一顿热乎乎的饭。\n\n"
-        "学习从来不只是为了考试。你写下的每一个字，将来都会带你去看更大的世界，"
-        "去遇见有趣的朋友，去品尝没吃过的美食。爸爸会一直陪着你，"
-        "看你用自己的方式，一点一点地认识这个世界。\n\n"
-        "子童，你最近学会了很多新的汉字，也会把心里的话慢慢写下来了。"
-        "每次看到你的字，爸爸都觉得很开心，希望你能一直保持好奇，"
-        "慢慢长大，也慢慢知道，无论什么时候，爸爸都在你身边。\n\n永远爱你的爸爸"
+        "宝贝，周末快乐！今天想和你聊聊最近发生的一些小事。\n\n"
+        "早上起来的时候，窗外阳光很好，风轻轻吹着树叶，路上已经有不少人在散步了。"
+        "我泡了一杯热茶，坐在桌边慢慢把今天想说的话写下来。\n\n"
+        "最近我开始学着把生活里的小事记下来：读到了哪一本有趣的书，"
+        "听到了哪一首喜欢的歌，遇到了哪些值得记住的人。"
+        "这些事情看起来很小，可回头再看的时候，会发现它们拼成了我们的日子。\n\n"
+        "如果周末天气不错，我们也可以一起去公园走走，看看树上的叶子，"
+        "听听小鸟的声音，再找个安静的地方坐一会儿。"
+        "遇到有趣的事情，记得把它写下来，等下次见面的时候讲给我听。\n\n"
+        "学习并不只是为了考试，而是为了让你以后有更多选择，"
+        "可以去看更大的世界，去认识有趣的朋友，去尝试没有做过的事情。"
+        "遇到困难的时候不要着急，慢慢想办法，也可以随时告诉家人。\n\n"
+        "认真吃饭，好好睡觉，保持好奇，也记得对自己温柔一点。"
+        "无论什么时候，我都愿意听你分享，也愿意陪你一点点长大。\n\n"
+        "有时候计划好的事情没有按想象发生，也没关系。"
+        "把注意力放回眼前，做好今天能做的一件小事，就已经很好了。\n\n"
+        "希望这一周的你，平安、开心、有新的发现。\n\n永远爱你的家人"
     )
     long_layouts = layout_long_pages(long_sample_text, "爸爸", long_title)
     long_images = render_pages(long_sample_text, "爸爸", long_title, previews=True)
@@ -571,11 +575,15 @@ def check_render(write_samples: bool, shell_base: Path | None) -> list[str]:
             raise AssertionError(f"长信页码异常：{page.page_no}/{page.page_count}")
         if len(page.frame) != FRAME_BYTES:
             raise AssertionError(f"长信第 {index} 页帧长度不是 {FRAME_BYTES}")
-        if not (1 <= page.char_count <= 280):
+        if not (1 <= page.char_count <= 160):
             raise AssertionError(f"长信第 {index} 页字数超出目标：{page.char_count}")
         if len(page.lines) > LONG_MAX_LINES:
             raise AssertionError(f"长信第 {index} 页行数过多：{len(page.lines)}")
-        if index < len(long_images) and page.char_count < 150:
+        if page.font_size != LETTER_BASE_FONT_SIZE:
+            raise AssertionError(
+                f"长信分页应使用基础大字号 {LETTER_BASE_FONT_SIZE}px：{page.font_size}"
+            )
+        if index < len(long_images) and page.char_count < 80:
             raise AssertionError(f"长信非末页字数过少：{page.char_count}")
         stats = validate_frame(page.frame)
         counts = stats["index_counts"]
@@ -593,15 +601,15 @@ def check_render(write_samples: bool, shell_base: Path | None) -> list[str]:
         )
         if body_bbox is None or body_bbox[3] > LONG_BODY_BOTTOM:
             raise AssertionError(f"长信正文越界：{body_bbox} (page {index})")
-        page_bbox = _dark_bbox(page.image, (340, 655, DESIGN_WIDTH, 700))
+        page_bbox = _dark_bbox(page.image, (340, 655, DESIGN_WIDTH, 710))
         if (
             page_bbox is None
             or page_bbox[2] - page_bbox[0] < 18
-            or page_bbox[1] <= body_bbox[3] + 40
+            or page_bbox[1] <= LONG_BODY_BOTTOM
         ):
             raise AssertionError(f"长信页脚页码不可见：{page_bbox} (page {index})")
     first_title_bbox = _dark_bbox(
-        long_images[0].image, (0, 60, DESIGN_WIDTH, LONG_BODY_TOP)
+        long_images[0].image, (0, 30, DESIGN_WIDTH, LONG_BODY_TOP)
     )
     if first_title_bbox is None or first_title_bbox[2] - first_title_bbox[0] < 60:
         raise AssertionError(f"长信第一页顶部没有标题：{first_title_bbox}")
@@ -613,9 +621,42 @@ def check_render(write_samples: bool, shell_base: Path | None) -> list[str]:
             f"长信标题与正文重叠：title={first_title_bbox}, body={first_body_bbox}"
         )
 
-    single_long_page = render_pages("简短但超过六十字的一封信，用来确认长信渲染器也能只排出一页。", "宝贝")
+    # 一页内能放下的短文自动放大字号；接近一页容量使用 30–34px 基础大字。
+    adaptive_short = render_pages("记得喝水，今天也要好好吃饭。", "宝贝", previews=True)
+    if len(adaptive_short) != 1 or adaptive_short[0].page_count != 1:
+        raise AssertionError("短文渲染器应返回单页")
+    if not (40 <= adaptive_short[0].font_size <= LETTER_MAX_FONT_SIZE):
+        raise AssertionError(f"短文未自动放大字号：{adaptive_short[0].font_size}")
+    validate_frame(adaptive_short[0].frame)
+    adaptive_sixty = render_pages("爱" * 60, "宝贝")
+    if len(adaptive_sixty) != 1 or adaptive_sixty[0].font_size < 40:
+        raise AssertionError(
+            f"60 字来信未自动放大字号：{adaptive_sixty[0].font_size}"
+        )
+    base_sentence = "今天也要好好吃饭，记得早点睡觉，周末一起去公园散步。"
+    weather = "天气好的时候，可以看看窗外的树和天上的云。"
+    max_one_page_text = (base_sentence + weather * 10)[:ONE_PAGE_MAX_CHARS]
+    if len(max_one_page_text) != ONE_PAGE_MAX_CHARS:
+        raise AssertionError("一页上限样例长度不对")
+    max_one_page = render_pages(max_one_page_text, "爸爸", "一页信笺", previews=True)
+    if len(max_one_page) != 1 or max_one_page[0].page_count != 1:
+        raise AssertionError("一页上限内的来信应排成单页")
+    if not (
+        LETTER_MIN_FONT_SIZE
+        <= max_one_page[0].font_size
+        <= LETTER_BASE_FONT_SIZE + 2
+    ):
+        raise AssertionError(
+            f"接近一页容量的字号超出基础范围：{max_one_page[0].font_size}"
+        )
+    validate_frame(max_one_page[0].frame)
+    single_long_page = render_pages(
+        "简短但超过六十字的一封信，用来确认来信渲染器也能只排出一页。", "宝贝"
+    )
     if len(single_long_page) != 1 or single_long_page[0].page_count != 1:
-        raise AssertionError("长信渲染器对短文本应返回单页")
+        raise AssertionError("来信渲染器对短文本应返回单页")
+    if single_long_page[0].font_size < 40:
+        raise AssertionError("短文单页应使用大字号")
     validate_frame(single_long_page[0].frame)
 
     for bad_long in ("", "   \n\t ", "爱" * (MAX_LONG_TEXT_CHARS + 1)):
@@ -632,9 +673,12 @@ def check_render(write_samples: bool, shell_base: Path | None) -> list[str]:
     else:
         raise AssertionError("超长标题未被拒绝")
     notes.append(
-        f"长信分页：{len(long_sample_text)} 字 -> {len(long_images)} 页，"
-        f"每页 {min(p.char_count for p in long_images)}–{max(p.char_count for p in long_images)} 字 / "
-        f"{min(len(p.lines) for p in long_images)}–{max(len(p.lines) for p in long_images)} 行，帧长与索引合法"
+        f"大字来信：短文 14 字 {adaptive_short[0].font_size}px 单页；"
+        f"{ONE_PAGE_MAX_CHARS} 字 {max_one_page[0].font_size}px 单页；"
+        f"长信 {len(long_sample_text)} 字 -> {len(long_images)} 页"
+        f"（{LETTER_BASE_FONT_SIZE}px，每页 "
+        f"{min(p.char_count for p in long_images)}–{max(p.char_count for p in long_images)} 字 / "
+        f"{min(len(p.lines) for p in long_images)}–{max(len(p.lines) for p in long_images)} 行）"
     )
 
     if write_samples:
@@ -670,8 +714,21 @@ def check_api() -> list[str]:
         assert resp.status_code == 200
         html = resp.get_data(as_text=True)
         assert "写一封来自爱的信" in html and "来自 · 宝贝" in html, "投信页缺少标题或默认来源"
+        assert 'maxlength="150"' in html and "一页最多" in html, "投信页缺少一页字数上限提示"
         assert client.get("/send/not-a-real-invite").status_code == 404
-        notes.append("投信页 GET 200 / 无效链接 404")
+        resp = client.get("/api/v1/capabilities")
+        assert resp.status_code == 200
+        capabilities = resp.get_json()
+        assert capabilities["one_page_max_chars"] == ONE_PAGE_MAX_CHARS
+        assert capabilities["letter_max_chars"] == ONE_PAGE_MAX_CHARS
+        assert capabilities["letter_base_font_size"] == LETTER_BASE_FONT_SIZE
+        assert capabilities["letter_min_font_size"] == LETTER_MIN_FONT_SIZE
+        assert capabilities["letter_max_font_size"] == LETTER_MAX_FONT_SIZE
+        assert capabilities["frame_bytes"] == FRAME_BYTES
+        assert resp.headers.get("Cache-Control") == "no-store"
+        notes.append(
+            f"投信页 GET 200 / 无效链接 404；capabilities 返回 one_page_max_chars={ONE_PAGE_MAX_CHARS}"
+        )
 
         resp = client.get(f"/api/v1/devices/{device_id}/next", headers=auth)
         assert resp.status_code == 204, resp.status_code
@@ -690,6 +747,7 @@ def check_api() -> list[str]:
             ({}, 400),
             ({"text": "   "}, 400),
             ({"text": "爱" * (MAX_LONG_TEXT_CHARS + 1)}, 400),
+            ({"text": "爱" * (ONE_PAGE_MAX_CHARS + 1)}, 400),
             ({"text": "加我微信聊"}, 400),
             ({"text": "看看 https://example.com"}, 400),
             ({"text": "记得喝水", "from_label": "很" * 13}, 400),
@@ -700,6 +758,16 @@ def check_api() -> list[str]:
             resp = client.post(f"/api/v1/invites/{invite}/messages", json=payload)
             assert resp.status_code == status, (payload, resp.status_code, resp.get_json())
             assert resp.get_json().get("error"), "错误响应应包含中文提示"
+        resp = client.post(
+            f"/api/v1/invites/{invite}/messages",
+            json={"text": "爱" * (ONE_PAGE_MAX_CHARS + 1)},
+        )
+        assert resp.status_code == 400
+        over_error = resp.get_json().get("error", "")
+        assert (
+            f"一页最多约 {ONE_PAGE_MAX_CHARS} 字" in over_error
+            and f"请精简到 {ONE_PAGE_MAX_CHARS} 字以内再寄出" in over_error
+        ), over_error
         assert (
             client.post("/api/v1/invites/nope/messages", json={"text": "你好"}).status_code
             == 404
@@ -811,84 +879,44 @@ def check_long_and_loop() -> list[str]:
         auth = {"Authorization": f"Bearer {token}"}
         client = app.test_client()
 
-        long_title = "给子童的信 · 冬天、杂志和周末"
-        long_text = (
-            "2026 年 12 月 20 日\n\n"
-            "子童，周末快乐！今天给你写三个小故事，聊聊冬天、杂志和周末。\n\n"
-            "这两天气温降下来了，爸爸在广州也觉得好冷。一想到你睡觉爱翻来覆去，就担心你没盖好被子会冻着。"
-            "我刚下单给你买了一件 170 码的黑色羽绒服和几双厚袜子，希望它能陪你暖暖和和地过完这个冬天。\n\n"
-            "这周老师给我看，你想订两本杂志，一共 180 块钱。爱看书是一个好习惯，我很支持。"
-            "我们没把这笔钱拿去买甜饮料，而是订了杂志，这是一个超级棒的投资。\n\n"
-            "周末是从周三的期盼里长出来的。安静地写下当下的心情，给家人打电话、写信、寄东西，"
-            "去痛痛快快地爬山、跑步、晒太阳，再试试好玩的新工具。永远爱你的爸爸"
-        )
+        db_path = Path(tmp) / "love.sqlite3"
+        one_page_title = "一页信笺 · 大字号"
+        base_sentence = "今天也要好好吃饭，记得早点睡觉，周末一起去公园散步。"
+        weather = "天气好的时候，可以看看窗外的树和天上的云。"
+        one_page_text = (base_sentence + weather * 10)[:ONE_PAGE_MAX_CHARS]
         resp = client.post(
             f"/api/v1/invites/{invite}/messages",
             json={
-                "text": long_text,
+                "text": one_page_text,
                 "from_label": "爸爸",
-                "title": long_title,
-                "kind": "daughter",
+                "title": one_page_title,
+                "kind": "note",
             },
         )
         assert resp.status_code == 201, resp.get_json()
-        long_resp = resp.get_json()
-        page_count = long_resp["page_count"]
-        message_ids = long_resp["message_ids"]
-        if page_count < 2 or len(message_ids) != page_count:
-            raise AssertionError(f"长文本分页数异常：{long_resp}")
-        assert long_resp["message_id"] == message_ids[0]
-        assert long_resp["title"] == long_title and long_resp["kind"] == "daughter"
-        assert long_resp["text"] == long_text
-        assert long_resp["image_bytes"] == FRAME_BYTES
-        assert long_resp["image_url"] == f"/api/v1/images/{message_ids[0]}.bin"
-
-        db_path = Path(tmp) / "love.sqlite3"
-        conn = sqlite3.connect(str(db_path))
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            "SELECT id, kind, title, page_no, page_count, loop, status, text "
-            "FROM messages WHERE device_id = ? ORDER BY created_at, rowid",
-            (device_id,),
-        ).fetchall()
-        conn.close()
-        if len(rows) != page_count:
-            raise AssertionError(f"分页消息入库数量不对：{len(rows)} vs {page_count}")
-        for index, row in enumerate(rows, 1):
-            assert row["id"] == message_ids[index - 1]
-            assert row["kind"] == "daughter" and row["title"] == long_title
-            assert row["page_no"] == index and row["page_count"] == page_count
-            assert row["loop"] == 0 and row["status"] == "pending"
-            assert row["text"].strip()
-            bin_path = Path(tmp) / "images" / f"{row['id']}.bin"
-            if bin_path.stat().st_size != FRAME_BYTES:
-                raise AssertionError(f"分页点阵文件大小不对：{bin_path}")
-
-        for index, expected_id in enumerate(message_ids, 1):
-            resp = client.get(f"/api/v1/devices/{device_id}/next", headers=auth)
-            assert resp.status_code == 200, resp.get_data(as_text=True)
-            body = resp.get_json()
-            assert body["message_id"] == expected_id
-            assert body["page_no"] == index and body["page_count"] == page_count
-            assert body["kind"] == "daughter" and body["title"] == long_title
-            assert body["image_bytes"] == FRAME_BYTES
-            image_resp = client.get(body["image_url"], headers=auth)
-            assert image_resp.status_code == 200
-            frame = image_resp.get_data()
-            if len(frame) != FRAME_BYTES:
-                raise AssertionError(f"下载的第 {index} 页不是 {FRAME_BYTES} 字节")
-            validate_frame(frame)
-            ack = client.post(
-                f"/api/v1/devices/{device_id}/messages/{expected_id}/ack",
-                headers=auth,
-                json={"shown_seconds": 30},
-            )
-            assert ack.status_code == 200, ack.get_json()
-
+        one_page_resp = resp.get_json()
+        if one_page_resp["page_count"] != 1 or len(one_page_resp["message_ids"]) != 1:
+            raise AssertionError(f"一页上限内的来信应只占一页：{one_page_resp}")
+        assert one_page_resp["title"] == one_page_title
+        assert one_page_resp["image_bytes"] == FRAME_BYTES
         resp = client.get(f"/api/v1/devices/{device_id}/next", headers=auth)
-        assert resp.status_code == 204, "loop=0 的长信读完后应返回 204"
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert body["message_id"] == one_page_resp["message_id"]
+        assert body["page_count"] == 1 and body["kind"] == "note"
+        image_resp = client.get(body["image_url"], headers=auth)
+        assert image_resp.status_code == 200
+        validate_frame(image_resp.get_data())
+        ack = client.post(
+            f"/api/v1/devices/{device_id}/messages/{one_page_resp['message_id']}/ack",
+            headers=auth,
+            json={"shown_seconds": 30},
+        )
+        assert ack.status_code == 200
+        resp = client.get(f"/api/v1/devices/{device_id}/next", headers=auth)
+        assert resp.status_code == 204
         notes.append(
-            f"长文本 POST -> {page_count} 页 -> 逐页 next/下载/ack -> 204（loop=0）通过"
+            f"一页来信 POST（{ONE_PAGE_MAX_CHARS} 字）-> 单页 -> next/下载/ack -> 204 通过"
         )
 
         # 循环队列：用 seed_letters.py 导入 2 封测试信，验证 loop=1 读完回到第一页与幂等重跑
@@ -899,10 +927,10 @@ def check_long_and_loop() -> list[str]:
         letters_data = [
             {
                 "order": 1,
-                "title": "给子童的信 · 第一封测试信",
+                "title": "给宝贝的信 · 第一封测试信",
                 "from_label": "爸爸",
                 "text": (
-                    "子童，你好！这是第一封测试信。\n\n"
+                    "宝贝，你好！这是第一封测试信。\n\n"
                     "爸爸想告诉你，无论你在哪里，爸爸都会陪着你。"
                     "记得好好吃饭，记得早点睡觉，记得抬头看看天上的云。"
                     "生活里会有很多有趣的小事，也会有让你难过的时候，"
@@ -921,10 +949,10 @@ def check_long_and_loop() -> list[str]:
             },
             {
                 "order": 2,
-                "title": "给子童的信 · 第二封测试信",
+                "title": "给宝贝的信 · 第二封测试信",
                 "from_label": "爸爸",
                 "text": (
-                    "子童，周末快乐！这是第二封测试信。\n\n"
+                    "宝贝，周末快乐！这是第二封测试信。\n\n"
                     "我们聊聊这个周末做了什么好玩的事情，"
                     "聊聊你喜欢的书、喜欢的画，还有下一次想去的地方。"
                     "等下次见面的时候，爸爸想和你一起去公园散步，"
@@ -954,7 +982,7 @@ def check_long_and_loop() -> list[str]:
             "--device",
             seed_device,
             "--name",
-            "女儿工牌",
+            "测试工牌",
             "--label",
             "爸爸",
             "--token",
@@ -1051,7 +1079,7 @@ def check_long_and_loop() -> list[str]:
             expect_page_count=first_letter_pages,
         )
 
-        # 中途通过 invite 投一条 loop=0 多页长信：应先于女儿信后续页显示，且不丢页/不乱序
+        # 中途通过 OSS inbox 同步一条 loop=0 多页长信：应先于女儿信后续页显示，且不丢页/不乱序
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         seed_invite_row = conn.execute(
@@ -1077,21 +1105,65 @@ def check_long_and_loop() -> list[str]:
             "都不会被长长的系列信压在后面，你也能随时看到爸爸最新写下的内容。\n\n"
             "—— 测试落款"
         )
-        resp = client.post(
-            f"/api/v1/invites/{seed_invite}/messages",
-            json={
-                "text": loop0_text,
-                "from_label": "妈妈",
-                "title": loop0_title,
-                "kind": "note",
-            },
+        oss_objects = {}
+        oss_requests = []
+        oss_handler = _make_mock_oss_handler(
+            "loop0-ak", "loop0-sk", "loop0-bucket", oss_objects, oss_requests
         )
-        assert resp.status_code == 201, resp.get_json()
-        loop0_resp = resp.get_json()
-        loop0_ids = loop0_resp["message_ids"]
-        loop0_pages = loop0_resp["page_count"]
-        if loop0_pages < 2 or len(loop0_ids) != loop0_pages:
-            raise AssertionError(f"插入的 loop=0 长信应分页为多页：{loop0_resp}")
+        oss_server = ThreadingHTTPServer(("127.0.0.1", 0), oss_handler)
+        oss_port = oss_server.server_port
+        oss_thread = threading.Thread(target=oss_server.serve_forever, daemon=True)
+        oss_thread.start()
+        saved_oss_env = {
+            key: value
+            for key, value in os.environ.items()
+            if key.startswith(("LOVE_OSS_", "FLASH_OSS_"))
+        }
+        try:
+            for key in list(os.environ):
+                if key.startswith(("LOVE_OSS_", "FLASH_OSS_")):
+                    os.environ.pop(key, None)
+            os.environ["LOVE_OSS_ENV_FILE"] = str(Path(tmp) / "no-oss.env")
+            os.environ["LOVE_OSS_ACCESS_KEY_ID"] = "loop0-ak"
+            os.environ["LOVE_OSS_ACCESS_KEY_SECRET"] = "loop0-sk"
+            os.environ["LOVE_OSS_BUCKET"] = "loop0-bucket"
+            os.environ["LOVE_OSS_ENDPOINT"] = f"http://127.0.0.1:{oss_port}"
+            os.environ["LOVE_OSS_PREFIX"] = "flash"
+            loop0_config = load_oss_config()
+            inbox_key = (
+                f"flash/love/devices/{seed_device}/inbox/1797940002000-loop0.json"
+            )
+            oss_objects[inbox_key] = {
+                "data": json.dumps(
+                    {
+                        "id": "loop0-note",
+                        "device": seed_device,
+                        "title": loop0_title,
+                        "from_label": "妈妈",
+                        "text": loop0_text,
+                        "kind": "note",
+                        "created": 1797940002000,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+                "last_modified": "2026-12-20T13:00:00.000Z",
+            }
+            synced = sync_device_inbox(
+                tmp, seed_device, config=loop0_config
+            )
+            if synced["imported"] != 1 or not synced["items"]:
+                raise AssertionError(f"OSS 中途长信同步失败：{synced}")
+            loop0_ids = synced["items"][0]["message_ids"]
+            loop0_pages = len(loop0_ids)
+            if loop0_pages < 2:
+                raise AssertionError(f"插入的 loop=0 长信应分页为多页：{loop0_pages}")
+        finally:
+            oss_server.shutdown()
+            oss_server.server_close()
+            for key in list(os.environ):
+                if key.startswith(("LOVE_OSS_", "FLASH_OSS_")):
+                    os.environ.pop(key, None)
+            os.environ.update(saved_oss_env)
         for index, expected_id in enumerate(loop0_ids, 1):
             fetch_and_ack(
                 expected_id,
@@ -1478,7 +1550,7 @@ def check_oss_inbox() -> list[str]:
                 raise AssertionError(f"OSS inbox prefix 不对：{prefix}")
 
             long_text = (
-                "子童，周末快乐！这是通过 OSS 收件箱送来的长信，会自动分页成多屏。\n\n"
+                "宝贝，周末快乐！这是通过 OSS 收件箱送来的长信，会自动分页成多屏。\n\n"
                 + "写信是很奇妙的，它可以把心里的话留下来，也可以让想念的人读到。"
                 "你可以写下今天吃到的好吃的，也可以写下你在学校遇到的朋友。"
                 "爸爸会把这些信一封一封收好，等下次见面的时候慢慢讲给你听。"
@@ -1764,15 +1836,15 @@ def check_oss_inbox() -> list[str]:
             upload_letters = [
                 {
                     "order": 1,
-                    "title": "给女儿的信 · 上传测试一",
+                    "title": "批量信件 · 上传测试一",
                     "from_label": "爸爸",
-                    "text": "子童，你好！这是通过上传脚本放入 OSS 的第一封信。",
+                    "text": "宝贝，你好！这是通过上传脚本放入 OSS 的第一封信。",
                 },
                 {
                     "order": 2,
-                    "title": "给女儿的信 · 上传测试二",
+                    "title": "批量信件 · 上传测试二",
                     "from_label": "爸爸",
-                    "text": "子童，周末快乐！这是通过上传脚本放入 OSS 的第二封信。",
+                    "text": "宝贝，周末快乐！这是通过上传脚本放入 OSS 的第二封信。",
                 },
             ]
             upload_json.write_text(
@@ -2003,7 +2075,7 @@ def check_oss_outbox() -> list[str]:
         client = app.test_client()
 
         loop_paragraph = (
-            "子童，你好！这是用于测试 OSS 直读发布页的循环信件内容，"
+            "宝贝，你好！这是用于测试 OSS 直读发布页的循环信件内容，"
             "爸爸想告诉你，无论你在哪里，爸爸都会陪着你。"
             "记得好好吃饭，记得早点睡觉，记得抬头看看天上的云。"
             "生活里会有很多有趣的小事，也会有让你难过的时候，"
@@ -2062,25 +2134,72 @@ def check_oss_outbox() -> list[str]:
                 "设备只要拿着 outbox 的长期预签名 MANIFEST_URL，就可以自己读取 manifest "
                 "并下载对应页面的预签名 URL，不需要公网服务器。",
                 "普通笔记使用单调递增的 seq 编号，设备记录 last_inbox_seq 后就不会重复显示；"
-                "没有新的普通笔记时，设备继续循环翻看女儿的信。",
+                "没有新的普通笔记时，设备保持当前画面（默认不推送历史循环信）。",
                 "每次发布都会保留最近一段时间内的普通笔记历史，旧的页可以从 manifest 中裁剪掉，"
                 "同时保持 seq 依然单调递增。",
                 "这条测试笔记还会检查第一页、第二页的标题、落款和页码字段是否完整。",
             ]
         )
-        resp = client.post(
-            f"/api/v1/invites/{invite}/messages",
-            json={
-                "text": long_note_text,
-                "from_label": "妈妈",
-                "title": "本地长笔记",
-                "kind": "note",
-            },
+        db_path = tmp_path / "love.sqlite3"
+        # 超过一页的新信通过 OSS inbox（note 允许分页）同步入队
+        sync_objects: dict[str, dict] = {}
+        sync_requests: list[dict] = []
+        sync_handler = _make_mock_oss_handler(
+            test_ak, test_sk, test_bucket, sync_objects, sync_requests
         )
-        assert resp.status_code == 201, resp.get_json()
-        long_note = resp.get_json()
-        if long_note["page_count"] < 2:
-            raise AssertionError(f"outbox 长笔记应分页为多页：{long_note}")
+        sync_server = ThreadingHTTPServer(("127.0.0.1", 0), sync_handler)
+        sync_port = sync_server.server_port
+        threading.Thread(target=sync_server.serve_forever, daemon=True).start()
+        saved_sync_env = {
+            key: value
+            for key, value in os.environ.items()
+            if key.startswith(("LOVE_OSS_", "FLASH_OSS_"))
+        }
+        try:
+            for key in list(os.environ):
+                if key.startswith(("LOVE_OSS_", "FLASH_OSS_")):
+                    os.environ.pop(key, None)
+            os.environ["LOVE_OSS_ENV_FILE"] = str(tmp_path / "no-oss.env")
+            os.environ["LOVE_OSS_ACCESS_KEY_ID"] = test_ak
+            os.environ["LOVE_OSS_ACCESS_KEY_SECRET"] = test_sk
+            os.environ["LOVE_OSS_BUCKET"] = test_bucket
+            os.environ["LOVE_OSS_ENDPOINT"] = f"http://127.0.0.1:{sync_port}"
+            os.environ["LOVE_OSS_PREFIX"] = "flash"
+            sync_config = load_oss_config()
+            long_key = (
+                f"flash/love/devices/{device_id}/inbox/1797940003000-longnote.json"
+            )
+            sync_objects[long_key] = {
+                "data": json.dumps(
+                    {
+                        "id": "long-note",
+                        "device": device_id,
+                        "title": "本地长笔记",
+                        "from_label": "妈妈",
+                        "text": long_note_text,
+                        "kind": "note",
+                        "created": 1797940003000,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+                "last_modified": "2026-12-20T13:30:00.000Z",
+            }
+            sync_result = sync_device_inbox(
+                tmp, device_id, config=sync_config, logger=silent_logger
+            )
+            if sync_result["imported"] != 1 or not sync_result["items"]:
+                raise AssertionError(f"outbox 长笔记 OSS 同步失败：{sync_result}")
+            long_note_ids = sync_result["items"][0]["message_ids"]
+            long_note_pages = len(long_note_ids)
+            if long_note_pages < 2:
+                raise AssertionError(f"outbox 长笔记应分页为多页：{long_note_pages}")
+        finally:
+            sync_server.shutdown()
+            sync_server.server_close()
+            for key in list(os.environ):
+                if key.startswith(("LOVE_OSS_", "FLASH_OSS_")):
+                    os.environ.pop(key, None)
+            os.environ.update(saved_sync_env)
         resp = client.post(
             f"/api/v1/invites/{invite}/messages",
             json={
@@ -2093,7 +2212,6 @@ def check_oss_outbox() -> list[str]:
         assert resp.status_code == 201, resp.get_json()
         short_note = resp.get_json()
 
-        db_path = tmp_path / "love.sqlite3"
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         loop_rows = conn.execute(
@@ -2107,9 +2225,9 @@ def check_oss_outbox() -> list[str]:
             (device_id,),
         ).fetchall()
         conn.close()
-        if len(loop_rows) < 4:
+        if len(loop_rows) < 2:
             raise AssertionError(f"outbox 测试循环信件页数过少：{len(loop_rows)}")
-        if len(inbox_rows) != long_note["page_count"] + 1:
+        if len(inbox_rows) != long_note_pages + 1:
             raise AssertionError(f"outbox 普通来信页数异常：{len(inbox_rows)}")
 
         objects: dict[str, dict] = {}
@@ -2179,20 +2297,28 @@ def check_oss_outbox() -> list[str]:
                 and manifest["generated_at"]
             ):
                 raise AssertionError(f"manifest 基础字段异常：{manifest}")
-            if [item["id"] for item in manifest["loop"]] != [
-                row["id"] for row in loop_rows
-            ]:
-                raise AssertionError("manifest.loop 顺序或内容异常")
+            if manifest["loop"] != []:
+                raise AssertionError(
+                    "默认 publish 不应发布历史 loop 队列，manifest.loop 应为空"
+                )
+            for row in loop_rows:
+                loop_page_key = (
+                    f"flash/love/devices/{device_id}/outbox/pages/{row['id']}.bin"
+                )
+                if loop_page_key in objects:
+                    raise AssertionError(
+                        f"默认 publish 不应上传历史循环信页面：{loop_page_key}"
+                    )
             if [item["id"] for item in manifest["inbox"]] != [
                 row["id"] for row in inbox_rows
             ]:
                 raise AssertionError("manifest.inbox 顺序或内容异常")
-            if published["loop_pages"] != len(loop_rows) or published["inbox_pages"] != len(
-                inbox_rows
-            ):
+            if published["loop_pages"] != 0 or published["inbox_pages"] != len(inbox_rows):
                 raise AssertionError(f"publish 统计异常：{published}")
-            if published["pages_uploaded"] != len(loop_rows) + len(inbox_rows):
+            if published["pages_uploaded"] != len(inbox_rows):
                 raise AssertionError("publish 上传 pages 数量异常")
+            if published.get("include_loop") is not False:
+                raise AssertionError("publish 默认 include_loop 应为 False")
             if not published["manifest_url"].startswith("https://"):
                 raise AssertionError("manifest_url 不是 HTTPS")
             manifest_expires = _verify_presign(
@@ -2200,19 +2326,6 @@ def check_oss_outbox() -> list[str]:
             )
             if manifest_expires < now + 3650 * 86400 - 3600:
                 raise AssertionError("manifest_url 有效期不足")
-            for item, row in zip(manifest["loop"], loop_rows):
-                if not (
-                    item["title"] == row["title"]
-                    and item["from_label"] == row["from_label"]
-                    and item["page_no"] == row["page_no"]
-                    and item["page_count"] == row["page_count"]
-                ):
-                    raise AssertionError(f"loop page 字段异常：{item} vs {dict(row)}")
-                page_key = f"flash/love/devices/{device_id}/outbox/pages/{item['id']}.bin"
-                _verify_presign(item["url"], config, page_key)
-                if page_key not in objects:
-                    raise AssertionError(f"缺少 outbox page：{page_key}")
-                validate_frame(objects[page_key]["data"])
             seqs = [item["seq"] for item in manifest["inbox"]]
             if (
                 len(set(seqs)) != len(seqs)
@@ -2254,7 +2367,7 @@ def check_oss_outbox() -> list[str]:
                 raise AssertionError("重复 publish 上传数量变化")
 
             # 点阵缺失时自动重新渲染并写回
-            missing_ids = [loop_rows[0]["id"], inbox_rows[0]["id"]]
+            missing_ids = [inbox_rows[0]["id"], inbox_rows[-1]["id"]]
             for message_id in missing_ids:
                 (Path(tmp) / "images" / f"{message_id}.bin").unlink()
             publish_device(
@@ -2287,12 +2400,12 @@ def check_oss_outbox() -> list[str]:
                 raise AssertionError(
                     f"inbox 裁剪后应保留 30 条普通笔记：{len(manifest3['inbox'])}"
                 )
-            if trimmed["inbox_trimmed_pages"] != 2:
+            if trimmed["inbox_trimmed_pages"] != long_note_pages:
                 raise AssertionError(
-                    f"inbox 裁剪页数异常：{trimmed['inbox_trimmed_pages']}"
+                    f"inbox 裁剪页数异常：{trimmed['inbox_trimmed_pages']} vs {long_note_pages}"
                 )
-            if len(manifest3["loop"]) != len(loop_rows):
-                raise AssertionError("裁剪 inbox 不应影响 loop 队列")
+            if manifest3["loop"] != []:
+                raise AssertionError("裁剪 inbox 后 manifest.loop 仍应为空")
             seqs3 = [item["seq"] for item in manifest3["inbox"]]
             if seqs3 != sorted(seqs3) or len(set(seqs3)) != len(seqs3):
                 raise AssertionError("裁剪后 inbox seq 不单调")
@@ -2330,36 +2443,6 @@ def check_oss_outbox() -> list[str]:
             if not seed2:
                 raise AssertionError("daemon 数据目录没有示例设备")
             device2 = seed2["device_id"]
-            seed2_resp = subprocess.run(
-                [
-                    sys.executable,
-                    str(SERVER_DIR / "seed_letters.py"),
-                    "--json",
-                    str(letters_json),
-                    "--device",
-                    device2,
-                    "--name",
-                    "守护测试工牌",
-                    "--label",
-                    "爸爸",
-                    "--data-dir",
-                    str(daemon_dir),
-                ],
-                capture_output=True,
-                text=True,
-                env=seed_env,
-                timeout=120,
-            )
-            if seed2_resp.returncode != 0:
-                raise AssertionError(
-                    f"daemon seed 失败：{seed2_resp.stderr}\n{seed2_resp.stdout}"
-                )
-            conn = sqlite3.connect(str(daemon_dir / "love.sqlite3"))
-            loop_pages2 = conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE device_id = ? AND loop = 1",
-                (device2,),
-            ).fetchone()[0]
-            conn.close()
             objects.clear()
             requests.clear()
             daemon_inbox_prefix = f"flash/love/devices/{device2}/inbox/"
@@ -2367,8 +2450,8 @@ def check_oss_outbox() -> list[str]:
                 [
                     "守护进程测试笔记：Flash 把这条笔记放进 OSS inbox，"
                     "本机守护进程会调用 sync_device_inbox 把它渲染入队。",
-                    "随后守护进程发布 outbox，manifest 里会同时包含这条普通笔记和循环信件。",
-                    "设备从 OSS 直读 manifest 时，会先按 seq 显示这条笔记，再继续翻循环信件。",
+                    "随后守护进程发布 outbox，默认只发布新信，manifest.loop 保持为空。",
+                    "设备从 OSS 直读 manifest 时会按 seq 显示这条笔记，没有新信时保持当前画面。",
                     "这条笔记需要足够长，以便验证多页分页也会进入 manifest 的 inbox 数组。",
                     "所有页面的 URL 都是长期 HTTPS 预签名地址，设备不需要保存 AccessKey。",
                     "测试完成后再次运行守护进程，应看到 imported=0 且 manifest 的 seq 保持稳定。",
@@ -2459,9 +2542,9 @@ def check_oss_outbox() -> list[str]:
                 (device2,),
             ).fetchall()
             conn.close()
-            if len(daemon_manifest["loop"]) != loop_pages2:
+            if daemon_manifest["loop"] != []:
                 raise AssertionError(
-                    f"daemon manifest loop 页数异常：{len(daemon_manifest['loop'])} vs {loop_pages2}"
+                    "daemon 默认只发布新信，不应包含历史 loop 队列"
                 )
             if len(daemon_manifest["inbox"]) != len(daemon_inbox_rows) or not daemon_inbox_rows:
                 raise AssertionError("daemon manifest 未包含新同步的笔记页")
@@ -2541,8 +2624,9 @@ def check_oss_outbox() -> list[str]:
 
             notes.append(
                 "OSS 直读：预签名 HTTPS URL 签名/有效期、publish outbox pages+manifest、"
-                "loop 顺序与 inbox seq 单调、重复发布幂等、缺失点阵重渲染、"
-                "inbox 裁剪后 seq 保持单调且 loop 保留、love_local_daemon --once "
+                "默认 manifest.loop 为空且不发布历史循环信、inbox seq 单调、"
+                "重复发布幂等、缺失点阵重渲染、inbox 裁剪后 seq 保持单调、"
+                "love_local_daemon --once（仅新信）"
                 "（sync→publish、单实例锁、未配置不崩溃）全部通过"
             )
         finally:
@@ -2610,7 +2694,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  - {line}")
     print(
         f"全部通过：帧大小 {FRAME_BYTES} 字节；缓冲区 {BUFFER_WIDTH}×{BUFFER_HEIGHT}；"
-        f"正文最大宽度 {BODY_MAX_WIDTH}px；最多 {BODY_MAX_LINES} 行。"
+        f"短消息最多 {BODY_MAX_LINES} 行；来信一页最多 {ONE_PAGE_MAX_CHARS} 字，"
+        f"字号 {LETTER_MIN_FONT_SIZE}–{LETTER_MAX_FONT_SIZE}px（基础 {LETTER_BASE_FONT_SIZE}px）。"
     )
     return 0
 

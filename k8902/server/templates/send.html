@@ -208,17 +208,17 @@
       </svg>
       <h1>写一封来自爱的信</h1>
       {% if valid %}
-      <p class="subtitle">一句话也好，一封长信也好，它会出现在「{{ device_name }}」的电子工牌上。</p>
+      <p class="subtitle">写一页大字信笺，它会出现在「{{ device_name }}」的电子工牌上。</p>
       <form id="love-form" action="/api/v1/invites/{{ invite_token }}/messages" method="post" novalidate>
         <label class="field-label" for="text">想说的话</label>
-        <textarea id="text" name="text" maxlength="{{ 6000 }}" placeholder="例如：记得喝水，今天也要好好吃饭。" autofocus></textarea>
+        <textarea id="text" name="text" maxlength="{{ one_page_max_chars }}" placeholder="例如：记得喝水，今天也要好好吃饭。" autofocus></textarea>
         <div class="meta">
           <span>一次只显示一屏，不催回复</span>
-          <span id="counter" class="counter">0 / 6000</span>
+          <span id="counter" class="counter">0 / {{ one_page_max_chars }}</span>
         </div>
 
         <label class="field-label" for="title">标题（可选）</label>
-        <input class="title-input" id="title" name="title" type="text" maxlength="100" placeholder="例如：给子童的信 · 冬天、杂志和周末">
+        <input class="title-input" id="title" name="title" type="text" maxlength="{{ max_title_chars }}" placeholder="例如：给宝贝的信 · 周末小记">
         <div style="height: 18px"></div>
 
         <span class="field-label">这封信来自</span>
@@ -236,7 +236,7 @@
         <button class="send" id="send-btn" type="submit">寄出这句话</button>
         <div id="result" class="result" role="status" aria-live="polite"></div>
       </form>
-      <p class="hint">1–6000 字，超过 60 字会自动分页成多屏，按键翻页<br>不显示你的真实姓名 · 不要求回复</p>
+      <p class="hint">一页最多 {{ one_page_max_chars }} 字 · 超过请精简后再寄出<br>不显示你的真实姓名 · 不要求回复</p>
       {% else %}
       <div class="invalid">
         <p>{{ error }}</p>
@@ -257,7 +257,7 @@
       var button = document.getElementById('send-btn');
       var result = document.getElementById('result');
       var inviteToken = {{ invite_token|tojson }};
-      var maxChars = 6000;
+      var maxChars = {{ one_page_max_chars }};
 
       function updateCounter() {
         var len = Array.from(text.value.trim()).length;
@@ -282,7 +282,7 @@
           return;
         }
         if (len > maxChars) {
-          showResult('error', '这封信太长了，最多 6000 字，可以分几封寄出。');
+          showResult('error', '一页最多约 ' + maxChars + ' 字，请精简到 ' + maxChars + ' 字以内再寄出。');
           return;
         }
         var selected = form.querySelector('input[name="from_label"]:checked');
