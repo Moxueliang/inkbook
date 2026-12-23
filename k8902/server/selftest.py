@@ -2674,7 +2674,15 @@ def check_firmware_fast_refresh() -> list[str]:
                     f"Lua 语法检查失败 {rel}：{result.stderr}\n{result.stdout}"
                 )
     script = SERVER_DIR / "test_fast_refresh.lua"
-    scenarios = ["driver", "fast_on", "fast_fallback", "fast_off", "legacy"]
+    scenarios = [
+        "driver",
+        "fast_on",
+        "fast_luac",
+        "fast_lua_fallback",
+        "fast_fallback",
+        "fast_off",
+        "legacy",
+    ]
     for scenario in scenarios:
         try:
             result = subprocess.run(
@@ -2692,6 +2700,7 @@ def check_firmware_fast_refresh() -> list[str]:
             )
     notes.append(
         "固件 Lua 模拟：A02 Fast v3 转换（36 种合法原生字节/172800 字节帧/非法帧/方向开关）、"
+        "Luatools/luatos-cli .luac 优先与 .lua 回退加载、"
         "清底+A/B 双相刷新时序与 SPI 相位数据、快刷异常自动回退 epd 全刷、"
         "FAST_REFRESH 开关与旧服务端模式全部通过"
     )

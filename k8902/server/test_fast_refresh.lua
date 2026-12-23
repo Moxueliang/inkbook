@@ -1,7 +1,8 @@
 -- Lua 5.3 本地模拟测试：A02 Fast v3 驱动转换/刷新、fromlove 开关与回退、旧服务端模式。
--- 用法： lua5.3 test_fast_refresh.lua <firmware_dir> <driver|fast_on|fast_fallback|fast_off|legacy>
+-- 用法： lua5.3 test_fast_refresh.lua <firmware_dir> <driver|fast_on|fast_luac|fast_lua_fallback|fast_fallback|fast_off|legacy>
 local firmware_dir = arg[1] or "../firmware"
 local scenario = arg[2] or "driver"
+local real_loadfile = loadfile
 package.path = firmware_dir .. "/?.lua;" .. firmware_dir .. "/libs/?.lua;" .. package.path
 
 local FRAME_BYTES = 172800
@@ -20,6 +21,7 @@ local state = {
     http_requests = {},
     full_draw_bin = nil,
     full_refresh_count = 0,
+    loadfile_paths = {},
 }
 
 local ticks = 1000
@@ -365,6 +367,14 @@ local function assert_fromlove()
             MANIFEST_URL = "https://bucket.example/manifest.json?sig=1",
             FAST_REFRESH = true,
         },
+        fast_luac = {
+            MANIFEST_URL = "https://bucket.example/manifest.json?sig=1",
+            FAST_REFRESH = true,
+        },
+        fast_lua_fallback = {
+            MANIFEST_URL = "https://bucket.example/manifest.json?sig=1",
+            FAST_REFRESH = true,
+        },
         fast_fallback = {
             MANIFEST_URL = "https://bucket.example/manifest.json?sig=1",
             FAST_REFRESH = true,
@@ -382,6 +392,26 @@ local function assert_fromlove()
     }
     local cfg = assert(configs[scenario], "unknown scenario " .. tostring(scenario))
     package.preload["config"] = function() return cfg end
+
+    if scenario == "fast_luac" or scenario == "fast_lua_fallback" then
+        -- 模拟 Luatools/luatos-cli 只有编译后的 .luac、require 找不到驱动的场景。
+        package.preload["a02fast_ist7601"] = function()
+            error("mock require miss a02fast_ist7601")
+        end
+        package.preload["libs.a02fast_ist7601"] = function()
+            error("mock require miss libs.a02fast_ist7601")
+        end
+        loadfile = function(path)
+            state.loadfile_paths[#state.loadfile_paths + 1] = path
+            if scenario == "fast_luac" and path == "/luadb/libs/a02fast_ist7601.luac" then
+                return real_loadfile(firmware_dir .. "/libs/a02fast_ist7601.lua")
+            end
+            if scenario == "fast_lua_fallback" and path == "/luadb/libs/a02fast_ist7601.lua" then
+                return real_loadfile(firmware_dir .. "/libs/a02fast_ist7601.lua")
+            end
+            return nil, "mock file not found: " .. path
+        end
+    end
 
     state.frame = build_valid_frame()
     state.manifest_url = "https://bucket.example/manifest.json?sig=1"
@@ -429,6 +459,30 @@ local function assert_fromlove()
             assert(not req.headers.Authorization, "OSS fast request should not carry Authorization")
         end
         print("ok fast_on")
+    elseif scenario == "fast_luac" or scenario == "fast_lua_fallback" then
+        assert(state.full_draw_bin == nil, scenario .. " unexpectedly used full draw")
+        assert(state.full_refresh_count == 0, scenario .. " unexpectedly used full refresh")
+        assert(#state.spi_events > 0, scenario .. " did not use fast SPI")
+        assert(log_has("A02 Fast v3 driver loaded"), scenario .. " missing driver loaded log")
+        assert(log_has("displayed fast oss page"), scenario .. " missing fast display log")
+        local driver = assert(real_loadfile(firmware_dir .. "/libs/a02fast_ist7601.lua"))()
+        local expected_a, expected_b = driver.from_native(state.frame)
+        local phases = extract_fast_phases(state.spi_events)
+        assert(#phases == 3, scenario .. " expected 3 phases")
+        assert(phases[2] == expected_a and phases[3] == expected_b, scenario .. " phase data mismatch")
+        if scenario == "fast_luac" then
+            assert(#state.loadfile_paths == 1, "fast_luac should stop at first .luac path")
+            assert(state.loadfile_paths[1] == "/luadb/libs/a02fast_ist7601.luac",
+                "fast_luac wrong path order: " .. tostring(state.loadfile_paths[1]))
+            assert(log_has("/luadb/libs/a02fast_ist7601.luac"), "fast_luac log missing path")
+        else
+            assert(#state.loadfile_paths == 3, "fast_lua_fallback should try both .luac then libs .lua")
+            assert(state.loadfile_paths[1] == "/luadb/libs/a02fast_ist7601.luac")
+            assert(state.loadfile_paths[2] == "/luadb/a02fast_ist7601.luac")
+            assert(state.loadfile_paths[3] == "/luadb/libs/a02fast_ist7601.lua")
+            assert(log_has("/luadb/libs/a02fast_ist7601.lua"), "fast_lua_fallback log missing path")
+        end
+        print("ok " .. scenario)
     elseif scenario == "fast_fallback" then
         assert(state.full_draw_bin == state.frame, "fallback full draw missing original frame")
         assert(state.full_refresh_count == 1, "fallback full refresh not called once")

@@ -88,7 +88,14 @@ local function get_fast_driver()
         end
     end
     -- 某些 LuatOS 工程 require 搜索路径不含 libs 子目录时，直接按脚本路径加载。
-    for _, path in ipairs({ "/luadb/libs/a02fast_ist7601.lua", "/luadb/a02fast_ist7601.lua" }) do
+    -- Luatools / luatos-cli 编译打包后脚本会变成 .luac（如 /luadb/libs/a02fast_ist7601.luac），
+    -- 因此优先尝试编译产物 .luac，再回退到 .lua 源码。
+    for _, path in ipairs({
+        "/luadb/libs/a02fast_ist7601.luac",
+        "/luadb/a02fast_ist7601.luac",
+        "/luadb/libs/a02fast_ist7601.lua",
+        "/luadb/a02fast_ist7601.lua",
+    }) do
         local chunk = loadfile and loadfile(path)
         if chunk then
             local ok, mod = pcall(chunk)
