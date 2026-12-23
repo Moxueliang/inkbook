@@ -203,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--base-url",
         default=None,
-        help="打印投信链接使用的服务地址（默认取环境变量 LOVE_PUBLIC_URL 或 http://127.0.0.1:5000）",
+        help="打印投信链接使用的服务地址（默认取环境变量 LOVE_PUBLIC_URL 或 http://127.0.0.1:5002）",
     )
     args = parser.parse_args(argv)
 

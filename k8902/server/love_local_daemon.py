@@ -9,7 +9,8 @@
     python3 love_local_daemon.py --device <imei> [--data-dir <dir>] [--once]
     python3 love_local_daemon.py --device <imei> --interval 30
 
-同一数据目录同时只允许运行一个实例（锁文件 <data-dir>/love_local_daemon.lock）。
+同一数据目录同时只允许运行一个实例（锁文件 <data-dir>/love_local_daemon.lock）；
+每轮 sync+publish 还持有 <data-dir>/love_publish.lock，避免与管理 API 并发写 manifest。
 OSS 未配置或请求失败时不会崩溃，打印错误后等待下一轮重试。
 """
 from __future__ import annotations
@@ -30,7 +31,12 @@ from oss_inbox import (  # noqa: E402
     load_config,
     sync_device_inbox,
 )
-from publish_oss import DEFAULT_EXPIRES_DAYS, publish_device  # noqa: E402
+from publish_lock import publish_lock  # noqa: E402
+from publish_oss import (  # noqa: E402
+    DEFAULT_EXPIRES_DAYS,
+    MAX_QUEUE_LETTERS,
+    publish_device,
+)
 
 LOGGER = logging.getLogger("love.daemon")
 LOCK_NAME = "love_local_daemon.lock"
@@ -81,6 +87,7 @@ def run_once(
     prefix: str | None = None,
     env_file: str | None = None,
     expires_days: int = DEFAULT_EXPIRES_DAYS,
+    max_letters: int = MAX_QUEUE_LETTERS,
     include_loop: bool = False,
     logger: logging.Logger | None = None,
 ) -> dict:
@@ -110,24 +117,35 @@ def run_once(
 
     directory = Path(data_dir).expanduser().resolve()
     try:
-        result["synced"] = sync_device_inbox(
-            directory, device_id, config=config, logger=log
-        )
-    except Exception as exc:
-        result["errors"].append(f"inbox sync 失败：{exc}")
-        return result
+        with publish_lock(directory):
+            try:
+                result["synced"] = sync_device_inbox(
+                    directory,
+                    device_id,
+                    config=config,
+                    logger=log,
+                    acquire_lock=False,
+                )
+            except Exception as exc:
+                result["errors"].append(f"inbox sync 失败：{exc}")
+                return result
 
-    try:
-        result["published"] = publish_device(
-            directory,
-            device_id,
-            config=config,
-            expires_days=expires_days,
-            include_loop=include_loop,
-            logger=log,
-        )
-    except Exception as exc:
-        result["errors"].append(f"outbox publish 失败：{exc}")
+            try:
+                result["published"] = publish_device(
+                    directory,
+                    device_id,
+                    config=config,
+                    expires_days=expires_days,
+                    max_letters=max_letters,
+                    include_loop=include_loop,
+                    logger=log,
+                    acquire_lock=False,
+                )
+            except Exception as exc:
+                result["errors"].append(f"outbox publish 失败：{exc}")
+                return result
+    except TimeoutError as exc:
+        result["errors"].append(f"等待发布锁失败：{exc}")
         return result
 
     result["ok"] = not result["errors"]
@@ -175,6 +193,12 @@ def main(argv: list[str] | None = None) -> int:
         help="预签名 URL 有效期天数（默认 3650 天）",
     )
     parser.add_argument(
+        "--max-letters",
+        type=int,
+        default=MAX_QUEUE_LETTERS,
+        help="manifest.inbox 本次发布最多保留 N 封新信（默认 10；不改变持久队列成员）",
+    )
+    parser.add_argument(
         "--interval",
         type=float,
         default=30.0,
@@ -195,6 +219,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--interval 必须大于 0")
     if args.expires_days <= 0:
         parser.error("--expires-days 必须大于 0")
+    if args.max_letters <= 0:
+        parser.error("--max-letters 必须大于 0")
 
     directory = data_dir_from_env_or_arg(args.data_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -216,6 +242,7 @@ def main(argv: list[str] | None = None) -> int:
                     prefix=args.prefix,
                     env_file=args.env_file,
                     expires_days=args.expires_days,
+                    max_letters=args.max_letters,
                     include_loop=args.include_loop,
                 )
             except Exception as exc:  # 守护进程不因单轮异常退出

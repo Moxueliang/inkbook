@@ -1,8 +1,9 @@
-# 合宙 K8902 电子工牌适配（v0.2.4 MVP：大字信笺 + 默认 A02 Fast v3 快刷 + 最近 10 封新信环形队列）
+# 合宙 K8902 电子工牌适配（v0.2.5 MVP：大字信笺 + 默认 A02 Fast v3 快刷 + 最近 10 封新信环形队列 + 本地管理 API）
 
 > 这是「来自爱的信」在 **合宙 K8902 电子工牌（Air8902 V0 / Air780EHM）** 上的第一个可烧录 MVP：
 > LuatOS Lua 固件负责联网取图、刷六色墨水屏、侧键循环最近 10 封新信、插电/醒着时每 5 分钟自动查新信；Python 服务端负责把来信渲染成
-> 172800 字节的 6 色 4-bit 点阵并投递到设备。
+> 172800 字节的 6 色 4-bit 点阵并投递到设备；v0.2.5 在本地服务端新增只绑定 `127.0.0.1` 的管理 API
+> （默认 `127.0.0.1:5002`），供 Flash Web 服务端代理查看/编辑/删除最近 10 封新信环形队列。
 >
 > **重要：本版本已在真机验证 A02 Fast v3 快刷（`.luac` 加载成功、约 6.8 秒，主人已确认观感正常）并默认开启；
 > 屏幕方向/半字节顺序、4G/PSM+ 时序、插电自动轮询日志等其余流程仍主要在模拟环境验证，真机继续调试时请按「已知限制」校准。**
@@ -72,11 +73,14 @@ k8902/
 │       └── default_love.bin      # 预置默认画面（172800 字节，首次开机无新信时显示）
 ├── server/                       # Python 3 + Pillow + Flask 本地渲染/投递服务
 │   ├── render.py                 # 来信 → 6 色 4-bit 点阵 (.bin) + PNG 预览
-│   ├── app.py                    # Flask + SQLite 本地 MVP 服务（发信、取信、下载、ack）
+│   ├── app.py                    # Flask + SQLite 本地 MVP 服务（发信、取信、下载、ack、本地管理 API）
+│   ├── queue_state.py            # 环形队列持久化状态（letter_id / inbox_queue / 挤出与删除墓碑）与旧库迁移
+│   ├── admin_queue.py            # 本地管理 API：队列查看/编辑/删除、重渲染与 OSS outbox 更新
+│   ├── publish_lock.py           # 跨进程/线程发布锁（love_publish.lock），避免管理 API 与 daemon 并发写 manifest
 │   ├── seed_letters.py           # 可选通用工具：批量导入 JSON 信件（loop=1；默认流程不导入历史信）
 │   ├── oss_inbox.py              # 从 OSS 收件箱读取 Flash 笔记（V1 签名，纯标准库）
 │   ├── upload_letters_to_oss.py  # 可选通用工具：把批量信件 JSON 上传到 OSS 收件箱
-│   ├── publish_oss.py            # 本机渲染后发布 outbox/pages + manifest 与 MANIFEST_URL
+│   ├── publish_oss.py            # 本机渲染后发布 outbox/pages + manifest 与 MANIFEST_URL（持久环形队列只发布 active 成员）
 │   ├── love_local_daemon.py      # 本机轮询：OSS inbox 同步 → 渲染入队 → 发布 OSS outbox
 │   ├── test_fast_refresh.lua     # Lua 5.3 模拟测试：快刷帧转换/时序/回退/开关/旧服务端
 │   ├── test_auto_poll.lua        # Lua 5.3 模拟测试：自动轮询/超时分类/手动重置/PSM+/维护
@@ -163,7 +167,7 @@ cp config.lua.example config.lua
 - `MANIFEST_URL`：**OSS 直读模式**的 `outbox/manifest.json` 长期 HTTPS 预签名 URL
   （由 `publish_oss.py --device <imei>` 打印）；非空时优先使用 OSS 直读并忽略 `BASE_URL`/`DEVICE_TOKEN`，
   留空则回退旧服务端模式。真实 URL 只写在本机 `config.lua`，不要提交；
-- `BASE_URL`：自建服务地址，不要以 `/` 结尾，例如 `http://192.168.1.20:5000` 或 `https://love.example.com`；
+- `BASE_URL`：自建服务地址，不要以 `/` 结尾，例如 `http://192.168.1.20:5002` 或 `https://love.example.com`；
 - `DEVICE_TOKEN`：服务端为该设备生成的设备令牌（`python3 app.py --list` 或创建设备时打印）；
 - `REQUEST_TIMEOUT_MS`、`DOWNLOAD_TIMEOUT_MS`、`WAIT_4G_SECONDS`：可选超时参数。
 - `AUTO_POLL_SECONDS`：可选，**默认 `300`**（5 分钟），`0` 表示关闭自动轮询；只在 OSS 直读模式
@@ -249,7 +253,7 @@ cp config.lua.example config.lua
 ```bash
 cd k8902/server
 python3 -m pip install -r requirements.txt   # 如受系统 PEP 668 限制，请用虚拟环境或 pip --user/--target
-python3 app.py                               # 默认 http://127.0.0.1:5000
+python3 app.py                               # 默认 http://127.0.0.1:5002
 ```
 
 启动时若数据库为空，会自动创建一个示例设备与投信链接，并在控制台打印：
@@ -258,20 +262,23 @@ python3 app.py                               # 默认 http://127.0.0.1:5000
 device_id:    860000000000001        # 示例 IMEI；真机请用 --create-device <真实IMEI>
 device_token: dev_xxx
 invite_token: inv_xxx
-投信页面:     http://127.0.0.1:5000/send/inv_xxx
+投信页面:     http://127.0.0.1:5002/send/inv_xxx
 ```
 
 常用参数：
 
 ```bash
-python3 app.py --host 0.0.0.0 --port 5000          # 允许局域网设备访问
+python3 app.py --host 0.0.0.0 --port 5002          # 允许局域网设备访问旧接口（管理 API 仍只接受回环请求）
+python3 app.py --host 127.0.0.1 --port 5002 --data-dir /path/to/data \
+  --env-file ~/.config/flash/oss.env               # 本机管理服务（推荐，供 Flash Web 代理调用）
 python3 app.py --data-dir /path/to/data            # 指定 SQLite 与图片目录
 python3 app.py --list                              # 查看本地设备/投信链接（含 token，仅本地调试）
 python3 app.py --create-device 861234567890123 --name 我的工牌 --label 宝贝
 ```
 
 环境变量：`LOVE_DATA_DIR`、`LOVE_FONT`、`LOVE_UI_FONT`、`LOVE_HOST`、`LOVE_PORT`、`LOVE_PUBLIC_URL`、`LOVE_DEBUG`、
-`LOVE_ROTATION`、`LOVE_FLIP_X`、`LOVE_FLIP_Y`、`LOVE_NIBBLE_ORDER`、`LOVE_SHELL_BASE`。
+`LOVE_ROTATION`、`LOVE_FLIP_X`、`LOVE_FLIP_Y`、`LOVE_NIBBLE_ORDER`、`LOVE_SHELL_BASE`；
+管理 API 发布复用 `LOVE_OSS_*` / `FLASH_OSS_*` / `LOVE_OSS_ENV_FILE`（见下文）。
 
 ### API（docs/03 的 MVP 子集）
 
@@ -283,6 +290,9 @@ python3 app.py --create-device 861234567890123 --name 我的工牌 --label 宝�
 | GET | `/api/v1/devices/<device_id>/next` | `Authorization: Bearer <device_token>` | 一页一屏取待显示消息：优先取 `loop=0` pending（普通/note/OSS 来信，`created_at`/`rowid` 升序），没有再取 `loop=1` pending（循环队列，若存在）；无消息返回 `204`；响应含 `message_id`、`image_url`、`image_bytes`、`kind`、`title`、`page_no`、`page_count`、`loop` 等 |
 | GET | `/api/v1/images/<message_id>.bin` | `Authorization: Bearer <device_token>` | 下载该消息的 172800 字节点阵（只允许消息所属设备的 token） |
 | POST | `/api/v1/devices/<device_id>/messages/<message_id>/ack` | `Authorization: Bearer <device_token>` | 确认已显示；幂等；可带 `shown_at`、`shown_seconds` |
+| GET | `/api/v1/admin/devices/<device_id>/queue` | 无（仅本机回环） | 查看当前环形队列（与 `manifest.inbox` 顺序一致） |
+| PATCH | `/api/v1/admin/devices/<device_id>/queue/<letter_id>` | 无（仅本机回环） | 编辑队列中某封新信的 `title` / `from_label` / `text`（≤150 字），重新渲染并发布 |
+| DELETE | `/api/v1/admin/devices/<device_id>/queue/<letter_id>` | 无（仅本机回环） | 从队列/manifest 移除该信，不补位、不复活旧信 |
 
 其他：`GET /` 服务说明页、`GET /healthz` 健康检查。
 
@@ -309,7 +319,9 @@ python3 app.py --create-device 861234567890123 --name 我的工牌 --label 宝�
 - **只推送新信（默认不再推送 11 封历史信）**：默认发布/OSS 直读流程只处理 Flash 通过 OSS inbox 上传的
   新信或新投递接口收到的新信，`manifest.loop` 默认空；`manifest.inbox` 是**最近 10 封新信环形队列**
   （新信进队、最旧整封挤出，多页信整封保留全部分页），没有新信时自动轮询/开机保持当前画面，
-  手动侧键循环翻看队列。`publish_oss.py` 可用 `--max-letters N` 调整保留封数（默认 10）。
+  手动侧键循环翻看队列；队列成员与挤出/删除状态持久化在 DB `inbox_queue` 表
+  （见「本地管理 API（Flash Web 管理环形队列）」），被挤出或删除的信不会复活。
+  `publish_oss.py` 可用 `--max-letters N` 限制本次 manifest 展示的最近 N 封（默认 10，不改变持久队列成员）。
   `seed_letters.py` 仍作为**可选的通用批量导入工具**保留（可指定 `--json <letters.json> --device <imei>`），
   但本次默认流程**不导入/不发布 11 封历史信**；`publish_oss.py --include-loop` 仅在显式需要时才发布
   DB 中 `loop=1` 的循环队列。设备端仍保留 `manifest.loop` 循环读取能力与旧服务端 `/next` 的
@@ -439,9 +451,11 @@ Inbox JSON 示例：
 - `loop`：**默认空数组**。本次默认不推送 11 封历史循环信；只有显式传 `--include-loop` 时才把 DB 中
   `loop=1` 的循环队列按顺序平铺发布，设备保留 `loop_index % #loop` 循环读取能力作为可选功能。
 - `inbox`：`loop=0` 的新信页（Flash OSS inbox 同步或新投递接口写入），按 `seq` 升序排列。`seq` 是持久化在本地 DB
-  `outbox_seq` 表的单调递增序号（同一多页笔记按页递增），重复发布保持稳定；发布时只保留最近
-  10 封新信（`--max-letters` 可配置）组成的环形队列，按“信”为单位整封保留全部分页（不会截断多页长信），
-  更旧的整封信从 `manifest.inbox` 剔除但 DB/outbox 历史对象保留，裁剪后剩余 `seq` 仍保持单调递增。
+  `outbox_seq` 表的单调递增序号（同一多页笔记按页递增），重复发布保持稳定；发布时只发布 DB `inbox_queue`
+  中 `active` 的最近 10 封新信（`--max-letters` 只限制本次展示上限，不改变持久队列成员）组成的环形队列，
+  按“信”为单位整封保留全部分页（不会截断多页长信）；被挤出（`evicted`）或被管理 API 删除（`deleted`）的
+  整封信不会出现在 `manifest.inbox`，也不会因重复 publish / OSS sync 复活，裁剪/删除后剩余 `seq` 仍保持单调递增
+  （删除页面不回收 `outbox_seq` 高水位，设备不会把后续新信误判为旧信）。
   设备手动侧键在这个队列里循环翻页，新信到来时优先显示未读新信。
 - **发布命令**：
 
@@ -456,7 +470,8 @@ Inbox JSON 示例：
   `manifest.loop` 输出空数组；把 `data/images/<message_id>.bin`（缺失/损坏时自动重新渲染并写回）上传到
   outbox/pages/，生成并上传 manifest，最后打印 `MANIFEST_URL=...`（默认 3650 天有效，指向 manifest.json 的
   HTTPS 预签名 URL）。重复 publish 覆盖同一批 page key 与 manifest，不产生重复对象/inbox 条目，`seq` 稳定。
-  `--max-letters` 控制环形队列保留的新信封数（默认 10；按整封信保留全部分页）。
+  `--max-letters` 控制本次 manifest.inbox 最多展示的最近新信封数（默认 10；按整封信保留全部分页），
+  只影响发布视图，不修改持久队列成员与 `evicted`/`deleted` 状态。
   `--include-loop` 仅供可选的历史循环队列使用，默认不要加（不会上传历史 11 封信页面）。
   OSS 上传仍使用 V1 header 签名（`oss_put_object`）。
 - **本机轮询守护进程**（不绑定公网端口，不需要 Flask 常驻）：
@@ -470,6 +485,9 @@ Inbox JSON 示例：
   每轮先调用 `oss_inbox.sync_device_inbox()` 同步该设备 inbox 并分页渲染入队，再调用
   `publish_oss.publish_device()` 发布 outbox；打印每轮同步/发布统计与 `MANIFEST_URL`。
   同一数据目录同时只允许一个实例（锁文件 `<data-dir>/love_local_daemon.lock`，flock 排他锁）。
+  每轮 sync+publish 还与管理 API / `publish_oss.py` 共用 `<data-dir>/love_publish.lock` 发布锁，
+  并发时不会用旧 manifest 覆盖管理 API 刚完成的编辑/删除。支持 `--max-letters N`（默认 10，
+  只限制本轮 manifest 展示，不改变持久队列成员）。
   OSS 未配置、网络失败或单轮异常不会崩溃，会打印错误并在下一轮重试；新笔记进入 inbox 后，
   下一轮即可在 manifest.inbox 中看到，`manifest.loop` 默认为空；服务端只保留最近 10 封新信，
   没有新信时自动轮询/开机保持当前画面，手动侧键仍可循环队列。
@@ -504,10 +522,148 @@ Inbox JSON 示例：
   `.env` 或 `config.lua` 提交进 git**；泄露后可重新生成/重新 publish 更新 manifest 与 URL。
   设备端不需要保存 OSS AccessKey；本机脚本建议使用只授予该 bucket 指定前缀读 inbox、写 outbox 的最小权限 Key。
 
+### 本地管理 API（Flash Web 管理环形队列）
+
+供**同一台电脑上的 Flash Web 服务端**代理调用，管理 K8902 墨水屏里最近 10 封新信的环形队列：
+默认只监听 `127.0.0.1:5002`、**无 CORS**，管理路由还会拒绝非回环来源（`remote_addr` 非
+`127.0.0.1`/`::1` 返回 403）；不要把它暴露到公网。API 本身不需要设备 token，但**编辑/删除需要 OSS 配置**
+才能把新点阵与 manifest 发布到 outbox。密钥只从环境变量 / env 文件读取，**不会打印或出现在响应里**。
+
+#### 启动命令与 OSS 配置
+
+```bash
+cd k8902/server
+python3 app.py --host 127.0.0.1 --port 5002 \
+  --data-dir /path/to/love-data \
+  --env-file ~/.config/flash/oss.env
+```
+
+- `--data-dir` 指向与 `love_local_daemon` / `publish_oss.py` **相同的本地数据目录**（同一个
+  `love.sqlite3` 与 `images/`）；
+- `--host/--port` 可覆盖监听地址，管理服务推荐 `127.0.0.1:5002`；环境变量
+  `LOVE_HOST` / `LOVE_PORT` 也可配置默认值；
+- OSS 配置复用 `oss_inbox.load_config`：`LOVE_OSS_ACCESS_KEY_ID`、`LOVE_OSS_ACCESS_KEY_SECRET`、
+  `LOVE_OSS_BUCKET`、`LOVE_OSS_ENDPOINT`、`LOVE_OSS_PREFIX`（默认 `flash`），兼容
+  `FLASH_OSS_AK`、`FLASH_OSS_SK`、`FLASH_OSS_BUCKET`、`FLASH_OSS_ENDPOINT`、`FLASH_OSS_PREFIX`；
+  可用启动参数 `--env-file` 或环境变量 `LOVE_OSS_ENV_FILE` 指定 env 文件；未显式指定时依次尝试
+  `.env`、`k8902/server/.env`、`k8902/.env`、仓库根 `.env`、`~/.config/flash/oss.env`；
+- OSS 未配置时：`GET /queue` 仍可只读查看本地队列；`PATCH` / `DELETE` 返回
+  `503 {"error":"OSS 未配置：缺少 ...。请设置 LOVE_OSS_* / FLASH_OSS_* 环境变量或 ~/.config/flash/oss.env（也可启动时用 --env-file 指定）。"}`
+  且**不修改 DB/本地文件**，不会崩溃；
+- 发布与 daemon 共用 `<data-dir>/love_publish.lock` 排他锁（管理 API 在锁内完成 DB 更新 + 立即
+  publish，daemon 每轮 sync+publish 也在同一把锁内），避免并发写 manifest 时旧内容覆盖刚完成的编辑/删除。
+
+#### 队列 / 编辑 / 删除语义
+
+- **队列成员 = 最近 10 封新信（`MAX_QUEUE_LETTERS=10`）**，与 `manifest.inbox` 顺序一致。
+  持久化在 DB：
+  - `messages.letter_id`：一封新信的稳定标识。新信直接复用 `batch_id`；已有旧库在 `init_db`
+    自动加列/回填（旧 `batch_id` 为空的历史消息按 `created_at`/`title`/`from_label`/`page_count`
+    等字段分组为 `legacy_*`），**不需要重新导入已有消息**；已有 10 封 seq8–17 可正确按信分组列出。
+  - `inbox_queue` 表记录每封信的 `state`（`active` / `evicted` / `deleted`）、入队顺序 `position`
+    和完整正文 `text`。新信追加到队尾；超过 10 封时最旧的 `active` 信永久标记为 `evicted`。
+  - **被挤出的历史信和被删除的信都不会复活**：重复 publish / OSS sync / `--max-letters` 只读取
+    `active` 成员；删除后队列允许暂时少于 10 封，后续新信再填满，不会从 `evicted` 历史里拉一封补位；
+  - `outbox_seq` 保留历史高水位（删除页面/信时不回收 seq），确保新信分配到的 `seq` 始终大于设备已见过的
+    `max_seen_seq`，不会被设备误判为旧信；删除信时保留 `oss_imports` 记录，确保同 OSS key 再次 sync
+    不会重新导入已删除的信；
+  - `publish_oss.py --max-letters N` 只限制本次发布 manifest 展示的最近 N 封，**不改变持久队列成员**，
+    临时缩小发布不会导致旧信复活或成员丢失。
+- **编辑（PATCH）**：支持部分字段 `title`、`from_label`、`text`（至少一个）。`text` 去除首尾空白后必须非空且
+  **≤ `ONE_PAGE_MAX_CHARS=150` 字**（与一页大字信笺上限一致），用现有 `render.py` 重新渲染为单页
+  172800 字节点阵；若原信是多页而编辑后变 1 页，会删除多余页（DB 行、本地点阵与 outbox 页面对象）。
+  编辑**保持该信在队列里的 `position`、第一页 `message_id` 和 `seq` 不变**，设备已记住的 seq/cursor 不受大改；
+  outbox 页面对象覆盖为新点阵，并立即调用 publish 重写 `manifest.json`（含新标题/落款与预签名 URL）。
+  校验失败不修改任何状态：空正文/超过 150 字返回 `400 {"error":"一页最多 150 字，请精简后再保存"}`；
+  标题 >100 字、落款为空或 >12 字等返回清晰中文 400；未知设备/`letter_id` 或已不在队列返回 404。
+- **删除（DELETE）**：从持久队列标记 `deleted` 墓碑并从 `manifest.inbox`/outbox 页面对象移除该信，
+  删除 DB 消息页、本地点阵与 OSS outbox 页面（OSS 对象清理为 best-effort，manifest 一定不再引用）；
+  不补位、不复活旧信；已删除信再次 DELETE 返回 404。
+
+#### API 示例
+
+`GET /api/v1/admin/devices/<device_id>/queue`
+
+```bash
+curl -s "http://127.0.0.1:5002/api/v1/admin/devices/860000000000001/queue"
+```
+
+```json
+{
+  "device_id": "860000000000001",
+  "max_letters": 10,
+  "generated_at": "2026-12-23T08:30:00Z",
+  "queue": [
+    {
+      "letter_id": "bat_5f0c9a3d2b7e4a10",
+      "title": "周日的事",
+      "from_label": "爸爸",
+      "text": "今天也要好好吃饭，记得早点睡觉。",
+      "created_at": "2026-12-23T04:19:57Z",
+      "seqs": [8],
+      "page_count": 1
+    }
+  ]
+}
+```
+
+多页信的 `seqs` 为该信各页的 seq 列表、`text` 为完整正文、`page_count` 为页数；单页信 `seqs` 只有一个元素。
+
+`PATCH /api/v1/admin/devices/<device_id>/queue/<letter_id>`（JSON body 支持部分字段）
+
+```bash
+curl -s -X PATCH \
+  "http://127.0.0.1:5002/api/v1/admin/devices/860000000000001/queue/bat_5f0c9a3d2b7e4a10" \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"周日的事（改）","from_label":"妈妈","text":"今天也要好好吃饭，记得早点睡觉。"}'
+```
+
+```json
+{
+  "ok": true,
+  "letter": {
+    "letter_id": "bat_5f0c9a3d2b7e4a10",
+    "title": "周日的事（改）",
+    "from_label": "妈妈",
+    "text": "今天也要好好吃饭，记得早点睡觉。",
+    "created_at": "2026-12-23T04:19:57Z",
+    "seqs": [8],
+    "page_count": 1
+  },
+  "queue": [
+    {
+      "letter_id": "bat_5f0c9a3d2b7e4a10",
+      "title": "周日的事（改）",
+      "from_label": "妈妈",
+      "text": "今天也要好好吃饭，记得早点睡觉。",
+      "created_at": "2026-12-23T04:19:57Z",
+      "seqs": [8],
+      "page_count": 1
+    }
+  ]
+}
+```
+
+校验错误示例：`400 {"error":"一页最多 150 字，请精简后再保存"}`；不存在示例：
+`404 {"error":"队列里没有这封信，可能已删除或已被挤出队列。"}`。
+
+`DELETE /api/v1/admin/devices/<device_id>/queue/<letter_id>`
+
+```bash
+curl -s -X DELETE \
+  "http://127.0.0.1:5002/api/v1/admin/devices/860000000000001/queue/bat_5f0c9a3d2b7e4a10"
+```
+
+```json
+{"ok": true, "queue": []}
+```
+
+响应中的 `queue` 是删除后的当前队列（可能暂时少于 10 封）；`PATCH` 响应里的 `queue` 同理。
+
 ### curl 发信 / 取信示例
 
 ```bash
-BASE=http://127.0.0.1:5000
+BASE=http://127.0.0.1:5002
 INVITE=inv_xxx
 IMEI=860000000000001
 TOKEN=dev_xxx
@@ -618,12 +774,12 @@ python3 selftest.py --write-samples
 
 ## 6. 端到端验证流程（发信 → 侧键取信 → 刷屏）
 
-1. 启动服务端：`cd k8902/server && python3 app.py --host 0.0.0.0 --port 5000`；
+1. 启动服务端：`cd k8902/server && python3 app.py --host 0.0.0.0 --port 5002`；
 2. 取得真机 IMEI（设备包装、Luatools 日志或 `AT+CGSN`，也可先在设备日志里看 `hmeta.devid()`），
    执行 `python3 app.py --create-device <真机IMEI> --name 我的工牌 --label 宝贝`，记下 `device_token` 与投信链接；
    - 如果只想先用示例设备/curl 模拟，直接用启动时自动生成的 `860000000000001` 与 token；
-3. 在电脑/手机上打开 `http://<服务器局域网IP>:5000/send/<invite_token>`，写一页大字信笺（**最多 150 字**，页面有计数/上限提示）并选择来源标签，点「寄出这句话」；
-4. 固件侧：复制 `config.lua.example` 为 `config.lua`，填 `BASE_URL = "http://<服务器局域网IP>:5000"` 与 `DEVICE_TOKEN`，
+3. 在电脑/手机上打开 `http://<服务器局域网IP>:5002/send/<invite_token>`，写一页大字信笺（**最多 150 字**，页面有计数/上限提示）并选择来源标签，点「寄出这句话」；
+4. 固件侧：复制 `config.lua.example` 为 `config.lua`，填 `BASE_URL = "http://<服务器局域网IP>:5002"` 与 `DEVICE_TOKEN`，
    按 Luatools 步骤烧录；插 USB 上电，观察日志出现 `fromlove boot` 与 `watchdog feed pulse sent`；
 5. **侧键短按**（或断电重启）触发取信：设备应依次打印 `download 200`、`displayed love message ...`、`ack ok ...`，
    墨水屏完成刷屏（OSS 直读模式默认走 A02 Fast v3 快刷，真机实测约 6.8 秒，主人已确认观感正常；设 `FAST_REFRESH=false` 可回退全刷约 30 秒，日志见 `fast clear/A/B/total ... ms`）；
@@ -659,7 +815,10 @@ OSS inbox 使用本地 mock OSS HTTP 服务验证了 V1 签名 List/Get/Put、`/
 缺失点阵重新渲染、最近 10 封新信环形队列（12 封后只留最近 10 封且多页信整封完整保留、
 新信挤掉最旧一封、裁剪后 seq 仍单调、`--max-letters` 可配置）、`love_local_daemon.py --once` 仅同步发布新信、
 单实例锁与 OSS 未配置不崩溃；
-`selftest.py` 的 API 全链路仍通过，
+`selftest.py` 的 API 全链路仍通过；本地管理 API（Flash Web 管理环形队列）使用 Flask test client + mock OSS +
+临时 data-dir 验证了 GET/PATCH/DELETE、编辑保持队列位置/seq/单页 172800 点阵/OSS manifest 更新、
+空/超过 150 字/未知 letter_id 报错、删除后不复活旧信补位、多页编辑合并删多余页、新信填满并挤掉最旧、
+旧库 `letter_id`/队列迁移与多页分组、OSS 未配置 503、重复 publish/OSS sync 幂等以及与 daemon 并发锁；
 真实启动 Flask 后用 curl 跑通发信（JSON/表单）→ `next` → 下载 172800 字节 → `ack` → `204`；
 Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境跑通「取信→下载→drawIndex4(172800)→ack→空闲」控制流；
 快刷使用 `test_fast_refresh.lua` 验证了 36 种原生字节转换、清底+A/B 相位数据、`.luac` 优先与 `.lua`
@@ -682,7 +841,7 @@ Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境�
   主人已确认水墨信笺观感正常；若朝向与全刷不同可用
   `FAST_ROTATE_180`/`FAST_SWAP_NIBBLES`/`FAST_REVERSE_BYTES` 校准，观感或耗时不符合预期可改回
   `FAST_REFRESH=false` 走全刷；快刷异常会自动回退全刷。
-- **无 OTA / 电量上报**：v0.2.4 不接 `libfota3`、`excloud` 或 EBOOK 平台，也不上报电池电压；升级靠 Luatools 重新烧录脚本。
+- **无 OTA / 电量上报**：v0.2.5 不接 `libfota3`、`excloud` 或 EBOOK 平台，也不上报电池电压；升级靠 Luatools 重新烧录脚本。
   固件保留上游 `libs/exepd_ist7601.lua` 作为参考，并新增 `libs/a02fast_ist7601.lua` 作为默认 A02 Fast v3 快刷（可配置关闭）。
 - **无漂流瓶后台 / 多用户**：服务端是本地 M1/MVP 子集，没有账号体系、漂流瓶先审后发、举报、限流、消息过期与
   生产级鉴权、HTTPS 终止；投递页链接泄露等同于发信权限，请只在可信网络/自托管环境演示。

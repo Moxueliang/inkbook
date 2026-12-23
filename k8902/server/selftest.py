@@ -2027,6 +2027,19 @@ def _make_mock_oss_handler(ak, sk, bucket, objects, requests):
             }
             self._send(200, b"ok", "text/plain")
 
+        def do_DELETE(self):
+            parsed = urlsplit(self.path)
+            path = unquote(parsed.path)
+            bucket_root = f"/{bucket}"
+            if not path.startswith(bucket_root + "/"):
+                self._send(404, b"<Error><Code>NotFound</Code></Error>")
+                return
+            key = path[len(bucket_root) + 1 :]
+            if not self._check_auth("DELETE", f"/{bucket}/{key}", ""):
+                return
+            objects.pop(key, None)
+            self._send(204, b"", "")
+
     return Handler
 
 
@@ -2816,6 +2829,998 @@ def check_oss_outbox() -> list[str]:
     return notes
 
 
+def check_admin_queue() -> list[str]:
+    notes: list[str] = []
+    # 清掉前面测试可能残留的 OSS 环境变量，确保本测试只使用自己的临时 env 文件。
+    for key in list(os.environ):
+        if key.startswith(("LOVE_OSS_", "FLASH_OSS_")):
+            os.environ.pop(key, None)
+    test_ak = "admin-ak"
+    test_sk = "admin-sk"
+    test_bucket = "love-admin-bucket"
+    silent_logger = logging.getLogger("love.selftest.admin")
+    silent_logger.disabled = True
+    silent_logger.propagate = False
+
+    with tempfile.TemporaryDirectory(prefix="love-admin-") as tmp:
+        tmp_path = Path(tmp)
+        objects: dict[str, dict] = {}
+        requests: list[dict] = []
+        handler = _make_mock_oss_handler(test_ak, test_sk, test_bucket, objects, requests)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        port = server.server_port
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            env_file = tmp_path / "oss.env"
+            env_file.write_text(
+                f"LOVE_OSS_ACCESS_KEY_ID={test_ak}\n"
+                f"LOVE_OSS_ACCESS_KEY_SECRET={test_sk}\n"
+                f"LOVE_OSS_BUCKET={test_bucket}\n"
+                f"LOVE_OSS_ENDPOINT=http://127.0.0.1:{port}\n"
+                "LOVE_OSS_PREFIX=flash\n",
+                encoding="utf-8",
+            )
+            data_dir = tmp_path / "admin-data"
+            app = create_app(data_dir, oss_env_file=str(env_file))
+            seed = app.config.get("SEED_INFO")
+            if not seed:
+                raise AssertionError("管理 API 测试数据目录没有示例设备")
+            device_id = seed["device_id"]
+            invite = seed["invite_token"]
+            client = app.test_client()
+            config = load_oss_config(env_file=str(env_file))
+            if not config.get("configured"):
+                raise AssertionError(f"管理 API 测试 OSS 配置未生效：{config.get('missing')}")
+
+            # 1) 空队列 GET：结构、无 CORS
+            resp = client.get(f"/api/v1/admin/devices/{device_id}/queue")
+            if resp.status_code != 200:
+                raise AssertionError(f"空队列 GET 失败：{resp.status_code} {resp.get_data(as_text=True)}")
+            empty = resp.get_json()
+            if (
+                empty.get("device_id") != device_id
+                or empty.get("max_letters") != 10
+                or not isinstance(empty.get("generated_at"), str)
+                or empty.get("queue") != []
+            ):
+                raise AssertionError(f"空队列响应结构异常：{empty}")
+            if "Access-Control-Allow-Origin" in resp.headers:
+                raise AssertionError("本地管理 API 不应返回 CORS 头")
+
+            # 2) 连续投 12 封新信：持久环形队列只保留最近 10 封，顺序与 seq 正确
+            created: list[dict] = []
+            for index in range(12):
+                resp = client.post(
+                    f"/api/v1/invites/{invite}/messages",
+                    json={
+                        "text": f"队列第 {index} 封信的正文，记得好好吃饭。",
+                        "title": f"队列信 {index}",
+                        "from_label": "爸爸",
+                        "kind": "note",
+                    },
+                )
+                if resp.status_code != 201:
+                    raise AssertionError(f"管理 API 测试投信失败：{resp.get_json()}")
+                body = resp.get_json()
+                if not body.get("letter_id"):
+                    raise AssertionError(f"投信响应缺少 letter_id：{body}")
+                created.append(body)
+
+            resp = client.get(f"/api/v1/admin/devices/{device_id}/queue")
+            queue_body = resp.get_json()
+            queue = queue_body["queue"]
+            if len(queue) != 10:
+                raise AssertionError(f"12 封新信后队列应只保留 10 封：{len(queue)}")
+            expected_titles = [f"队列信 {index}" for index in range(2, 12)]
+            if [item["title"] for item in queue] != expected_titles:
+                raise AssertionError(
+                    f"队列顺序/持久裁剪异常：{[item['title'] for item in queue]}"
+                )
+            for offset, item in enumerate(queue):
+                source = created[offset + 2]
+                if item["letter_id"] != source["letter_id"]:
+                    raise AssertionError(f"letter_id 不稳定：{item} vs {source}")
+                if item["seqs"] != [offset + 3] or item["page_count"] != 1:
+                    raise AssertionError(f"队列成员 seq/page_count 异常：{item}")
+                if (
+                    item["from_label"] != "爸爸"
+                    or item["text"] != f"队列第 {offset + 2} 封信的正文，记得好好吃饭。"
+                    or not item.get("created_at")
+                ):
+                    raise AssertionError(f"队列成员字段异常：{item}")
+            if [
+                child
+                for title in ("队列信 0", "队列信 1")
+                if title in expected_titles
+            ]:
+                raise AssertionError("被挤出队列的旧信不应出现在 queue")
+
+            manifest_key = f"flash/love/devices/{device_id}/outbox/manifest.json"
+            published = publish_device(
+                data_dir, device_id, config=config, logger=silent_logger
+            )
+            manifest = json.loads(objects[manifest_key]["data"].decode("utf-8"))
+            if [item["title"] for item in manifest["inbox"]] != expected_titles:
+                raise AssertionError(
+                    f"发布 manifest.inbox 与队列不一致：{[i['title'] for i in manifest['inbox']]}"
+                )
+            if manifest["loop"] != []:
+                raise AssertionError("管理队列发布后 manifest.loop 仍应为空")
+            if [item["seq"] for item in manifest["inbox"]] != list(range(3, 13)):
+                raise AssertionError(
+                    f"manifest.inbox seq 异常：{[item['seq'] for item in manifest['inbox']]}"
+                )
+            for item in manifest["inbox"]:
+                page_key = f"flash/love/devices/{device_id}/outbox/pages/{item['id']}.bin"
+                _verify_presign(item["url"], config, page_key)
+                if page_key not in objects:
+                    raise AssertionError(f"manifest 引用页面未上传：{page_key}")
+                validate_frame(objects[page_key]["data"])
+            if published["inbox_kept_notes"] != 10:
+                raise AssertionError(f"publish 队列统计异常：{published}")
+
+            def manifest_items() -> list[dict]:
+                return json.loads(
+                    objects[manifest_key]["data"].decode("utf-8")
+                )["inbox"]
+
+            # 3) PATCH 校验错误：未知设备/信 404，空/超 150 字 400 且提示清晰
+            target = queue[3]
+            target_id = target["letter_id"]
+            resp = client.patch(
+                f"/api/v1/admin/devices/{device_id}/queue/let_missing",
+                json={"text": "你好"},
+            )
+            if resp.status_code != 404 or not resp.get_json().get("error"):
+                raise AssertionError(f"未知 letter_id 应 404：{resp.status_code} {resp.get_json()}")
+            resp = client.patch(
+                f"/api/v1/admin/devices/no_such_device/queue/{target_id}",
+                json={"text": "你好"},
+            )
+            if resp.status_code != 404 or not resp.get_json().get("error"):
+                raise AssertionError(f"未知设备应 404：{resp.status_code} {resp.get_json()}")
+            for bad_payload in ({}, {"text": ""}, {"text": "   \n\t "}):
+                resp = client.patch(
+                    f"/api/v1/admin/devices/{device_id}/queue/{target_id}",
+                    json=bad_payload,
+                )
+                if resp.status_code != 400 or not resp.get_json().get("error"):
+                    raise AssertionError(
+                        f"空正文/空字段应 400：{bad_payload} -> {resp.status_code} {resp.get_json()}"
+                    )
+                if "text" in bad_payload and resp.get_json().get("error") != (
+                    "一页最多 150 字，请精简后再保存"
+                ):
+                    raise AssertionError(f"空正文错误提示异常：{resp.get_json()}")
+            resp = client.patch(
+                f"/api/v1/admin/devices/{device_id}/queue/{target_id}",
+                json={"text": "爱" * (ONE_PAGE_MAX_CHARS + 1)},
+            )
+            if resp.status_code != 400 or resp.get_json().get("error") != (
+                "一页最多 150 字，请精简后再保存"
+            ):
+                raise AssertionError(f"超 150 字校验异常：{resp.status_code} {resp.get_json()}")
+            resp = client.patch(
+                f"/api/v1/admin/devices/{device_id}/queue/{target_id}",
+                json={"title": "标" * (MAX_TITLE_CHARS + 1)},
+            )
+            if resp.status_code != 400 or "标题最多" not in resp.get_json().get("error", ""):
+                raise AssertionError(f"超长标题校验异常：{resp.status_code} {resp.get_json()}")
+            resp = client.patch(
+                f"/api/v1/admin/devices/{device_id}/queue/{target_id}",
+                json={"from_label": "落" * 13},
+            )
+            if resp.status_code != 400 or "落款最多" not in resp.get_json().get("error", ""):
+                raise AssertionError(f"超长落款校验异常：{resp.status_code} {resp.get_json()}")
+            resp = client.patch(
+                f"/api/v1/admin/devices/{device_id}/queue/{target_id}",
+                json={"from_label": "   "},
+            )
+            if resp.status_code != 400 or not resp.get_json().get("error"):
+                raise AssertionError(f"空落款校验异常：{resp.status_code} {resp.get_json()}")
+            unchanged = client.get(f"/api/v1/admin/devices/{device_id}/queue").get_json()["queue"]
+            if unchanged != queue:
+                raise AssertionError("校验失败不应修改队列内容")
+
+            # 4) PATCH 成功：修改标题/落款/正文 ≤150 字，保持位置/seq，单页 172800 点阵
+            target_manifest_item = next(
+                item for item in manifest_items() if item["seq"] == target["seqs"][0]
+            )
+            old_page_id = target_manifest_item["id"]
+            old_bin_path = data_dir / "images" / f"{old_page_id}.bin"
+            old_frame = old_bin_path.read_bytes()
+            edited_text = ("编辑后的单页正文，记得好好吃饭，早点睡觉。" * 8)[:150]
+            resp = client.patch(
+                f"/api/v1/admin/devices/{device_id}/queue/{target_id}",
+                json={
+                    "title": "编辑后的标题",
+                    "from_label": "妈妈",
+                    "text": edited_text,
+                },
+            )
+            if resp.status_code != 200:
+                raise AssertionError(f"PATCH 编辑失败：{resp.status_code} {resp.get_data(as_text=True)}")
+            edited = resp.get_json()
+            if edited.get("ok") is not True:
+                raise AssertionError(f"PATCH 响应缺少 ok=true：{edited}")
+            letter = edited["letter"]
+            if (
+                letter["letter_id"] != target_id
+                or letter["title"] != "编辑后的标题"
+                or letter["from_label"] != "妈妈"
+                or letter["text"] != edited_text.strip()
+                or letter["seqs"] != target["seqs"]
+                or letter["page_count"] != 1
+            ):
+                raise AssertionError(f"编辑后的 letter 字段异常：{letter}")
+            if [item["letter_id"] for item in edited["queue"]] != [
+                item["letter_id"] for item in queue
+            ]:
+                raise AssertionError("编辑后队列位置/顺序被打乱")
+            if edited["queue"][3] != letter:
+                raise AssertionError("PATCH 返回的 queue 未同步更新该信")
+            queue_after_edit = client.get(
+                f"/api/v1/admin/devices/{device_id}/queue"
+            ).get_json()["queue"]
+            if queue_after_edit != edited["queue"]:
+                raise AssertionError("GET queue 与 PATCH 返回队列不一致")
+
+            conn = sqlite3.connect(str(data_dir / "love.sqlite3"))
+            conn.row_factory = sqlite3.Row
+            target_rows = conn.execute(
+                "SELECT * FROM messages WHERE device_id = ? AND letter_id = ?",
+                (device_id, target_id),
+            ).fetchall()
+            if len(target_rows) != 1:
+                raise AssertionError(f"编辑后消息页数异常：{len(target_rows)}")
+            row = target_rows[0]
+            if (
+                row["id"] != old_page_id
+                or row["title"] != "编辑后的标题"
+                or row["from_label"] != "妈妈"
+                or row["text"] != edited_text.strip()
+                or row["page_count"] != 1
+            ):
+                raise AssertionError(f"编辑后的 DB 行异常：{dict(row)}")
+            seq_row = conn.execute(
+                "SELECT seq FROM outbox_seq WHERE device_id = ? AND message_id = ? AND page_no = 1",
+                (device_id, old_page_id),
+            ).fetchone()
+            if seq_row is None or seq_row["seq"] != target["seqs"][0]:
+                raise AssertionError(f"编辑后 seq 未保持原值：{seq_row}")
+            conn.close()
+
+            new_frame = old_bin_path.read_bytes()
+            if len(new_frame) != FRAME_BYTES or len(new_frame) == len(old_frame) and new_frame == old_frame:
+                raise AssertionError("编辑后未重新渲染或点阵大小异常")
+            validate_frame(new_frame)
+            edited_item = next(
+                item for item in manifest_items() if item["seq"] == target["seqs"][0]
+            )
+            edited_page_key = f"flash/love/devices/{device_id}/outbox/pages/{old_page_id}.bin"
+            if (
+                edited_item["id"] != old_page_id
+                or edited_item["title"] != "编辑后的标题"
+                or edited_item["from_label"] != "妈妈"
+                or edited_item["page_count"] != 1
+            ):
+                raise AssertionError(f"编辑后 manifest 页面元数据异常：{edited_item}")
+            _verify_presign(edited_item["url"], config, edited_page_key)
+            if objects[edited_page_key]["data"] != new_frame:
+                raise AssertionError("编辑后 OSS outbox 页面未更新为新点阵")
+            validate_frame(objects[edited_page_key]["data"])
+            if [item["title"] for item in manifest_items()] != [
+                item["title"] for item in queue_after_edit
+            ]:
+                raise AssertionError("编辑后 manifest 与队列顺序不一致")
+
+            # 部分字段 PATCH：只改 title，保持 from_label/text/seq/顺序
+            resp = client.patch(
+                f"/api/v1/admin/devices/{device_id}/queue/{target_id}",
+                json={"title": "只改标题"},
+            )
+            if resp.status_code != 200:
+                raise AssertionError(f"部分字段 PATCH 失败：{resp.status_code} {resp.get_json()}")
+            partial_letter = resp.get_json()["letter"]
+            if (
+                partial_letter["title"] != "只改标题"
+                or partial_letter["from_label"] != "妈妈"
+                or partial_letter["text"] != edited_text.strip()
+                or partial_letter["seqs"] != target["seqs"]
+            ):
+                raise AssertionError(f"部分字段编辑异常：{partial_letter}")
+            partial_item = next(
+                item for item in manifest_items() if item["seq"] == target["seqs"][0]
+            )
+            if partial_item["title"] != "只改标题":
+                raise AssertionError("只改标题后 manifest 未更新")
+            partial_frame = old_bin_path.read_bytes()
+            if objects[edited_page_key]["data"] != partial_frame:
+                raise AssertionError("只改标题后 OSS outbox 点阵未更新")
+
+            # 重复 publish + daemon 一轮：不撤掉编辑结果
+            keys_before_edit = set(objects)
+            seq_before_edit = {item["id"]: item["seq"] for item in manifest_items()}
+            publish_device(data_dir, device_id, config=config, logger=silent_logger)
+            from love_local_daemon import run_once
+
+            repeat_run = run_once(
+                data_dir, device_id, config=config, logger=silent_logger
+            )
+            if not repeat_run.get("ok"):
+                raise AssertionError(f"编辑后 daemon run_once 失败：{repeat_run}")
+            repeat_manifest = manifest_items()
+            if {item["id"]: item["seq"] for item in repeat_manifest} != seq_before_edit:
+                raise AssertionError("重复 publish/daemon 后编辑结果 seq 变化")
+            if set(objects) != keys_before_edit:
+                raise AssertionError("编辑后重复 publish 产生了多余对象")
+            still_edited = next(
+                item for item in repeat_manifest if item["id"] == old_page_id
+            )
+            if (
+                still_edited["title"] != "只改标题"
+                or still_edited["from_label"] != "妈妈"
+                or objects[edited_page_key]["data"] != partial_frame
+            ):
+                raise AssertionError("重复 publish/daemon 撤掉了编辑结果")
+
+            # 5) 多页长信 -> 编辑为 ≤150 字单页：删掉多余页，保留第一页 seq/位置
+            long_title = "管理多页信"
+            long_text = "\n\n".join(
+                ["这是一封会被编辑成单页的多页长信，用于验证多页合并后删掉多余页并保留队列位置与 seq。"] * 8
+            )
+            long_inbox_key = (
+                f"flash/love/devices/{device_id}/inbox/1797950000000-adminlong.json"
+            )
+            objects[long_inbox_key] = {
+                "data": json.dumps(
+                    {
+                        "id": "admin-long",
+                        "device": device_id,
+                        "title": long_title,
+                        "from_label": "爸爸",
+                        "text": long_text,
+                        "kind": "note",
+                        "created": 1797950000000,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+                "last_modified": "2026-12-20T15:00:00.000Z",
+            }
+            long_sync = sync_device_inbox(
+                data_dir, device_id, config=config, logger=silent_logger
+            )
+            if long_sync["imported"] != 1 or not long_sync["items"]:
+                raise AssertionError(f"管理 API 测试多页长信同步失败：{long_sync}")
+            long_message_ids = long_sync["items"][0]["message_ids"]
+            if len(long_message_ids) < 2:
+                raise AssertionError(f"管理多页长信应至少 2 页：{len(long_message_ids)}")
+            queue_with_long = client.get(
+                f"/api/v1/admin/devices/{device_id}/queue"
+            ).get_json()["queue"]
+            long_entry = next(
+                item for item in queue_with_long if item["title"] == long_title
+            )
+            if long_entry["page_count"] != len(long_message_ids) or len(long_entry["seqs"]) != len(long_message_ids):
+                raise AssertionError(f"多页信入队分组异常：{long_entry}")
+            long_letter_id = long_entry["letter_id"]
+            long_before_ids = [item["letter_id"] for item in queue_with_long]
+
+            publish_device(data_dir, device_id, config=config, logger=silent_logger)
+            long_manifest_items = [
+                item for item in manifest_items() if item["title"] == long_title
+            ]
+            if [item["id"] for item in long_manifest_items] != long_message_ids:
+                raise AssertionError("多页信发布页面不完整")
+            for item in long_manifest_items:
+                page_key = f"flash/love/devices/{device_id}/outbox/pages/{item['id']}.bin"
+                if page_key not in objects:
+                    raise AssertionError(f"多页信页面未上传：{page_key}")
+                validate_frame(objects[page_key]["data"])
+            max_seq_before_merge = max(
+                item["seq"] for item in manifest_items()
+            )
+            first_long_seq = long_entry["seqs"][0]
+            first_long_id = long_message_ids[0]
+            resp = client.patch(
+                f"/api/v1/admin/devices/{device_id}/queue/{long_letter_id}",
+                json={"text": "多页改成一页后的短正文"},
+            )
+            if resp.status_code != 200:
+                raise AssertionError(f"多页信编辑失败：{resp.status_code} {resp.get_data(as_text=True)}")
+            merged = resp.get_json()
+            merged_letter = merged["letter"]
+            if (
+                merged_letter["page_count"] != 1
+                or merged_letter["seqs"] != [first_long_seq]
+                or merged_letter["text"] != "多页改成一页后的短正文"
+            ):
+                raise AssertionError(f"多页合并后 letter 异常：{merged_letter}")
+            if [item["letter_id"] for item in merged["queue"]] != long_before_ids:
+                raise AssertionError("多页信编辑后队列顺序变化")
+            merged_manifest = manifest_items()
+            if any(item["id"] in long_message_ids[1:] for item in merged_manifest):
+                raise AssertionError("多页合并后 manifest 仍包含多余页")
+            merged_item = next(
+                item for item in merged_manifest if item["id"] == first_long_id
+            )
+            if (
+                merged_item["page_count"] != 1
+                or merged_item["page_no"] != 1
+                or merged_item["seq"] != first_long_seq
+            ):
+                raise AssertionError(f"多页合并后保留页异常：{merged_item}")
+            for extra_id in long_message_ids[1:]:
+                if (data_dir / "images" / f"{extra_id}.bin").exists():
+                    raise AssertionError(f"多页合并后多余本地页面未删除：{extra_id}")
+                extra_key = f"flash/love/devices/{device_id}/outbox/pages/{extra_id}.bin"
+                if extra_key in objects:
+                    raise AssertionError(f"多页合并后多余 outbox 页面未清理：{extra_key}")
+            conn = sqlite3.connect(str(data_dir / "love.sqlite3"))
+            conn.row_factory = sqlite3.Row
+            merged_rows = conn.execute(
+                "SELECT id FROM messages WHERE device_id = ? AND letter_id = ?",
+                (device_id, long_letter_id),
+            ).fetchall()
+            orphan_seq = conn.execute(
+                "SELECT 1 FROM outbox_seq WHERE device_id = ? AND message_id = ?",
+                (device_id, long_message_ids[-1]),
+            ).fetchone()
+            conn.close()
+            if [row["id"] for row in merged_rows] != [first_long_id]:
+                raise AssertionError("多页合并后 DB 页行未删除多余页")
+            if orphan_seq is None:
+                raise AssertionError("删除多余页后应保留 outbox_seq 高水位记录")
+
+            # 合并后新信 seq 仍大于设备见过的最大 seq（不复用）
+            resp = client.post(
+                f"/api/v1/invites/{invite}/messages",
+                json={
+                    "text": "多页合并后到达的新信",
+                    "title": "合并后新信",
+                    "from_label": "妈妈",
+                    "kind": "note",
+                },
+            )
+            if resp.status_code != 201:
+                raise AssertionError(f"合并后新信投递失败：{resp.get_json()}")
+            queue_after_new = client.get(
+                f"/api/v1/admin/devices/{device_id}/queue"
+            ).get_json()["queue"]
+            if len(queue_after_new) != 10 or queue_after_new[-1]["title"] != "合并后新信":
+                raise AssertionError(f"合并后新信未进队/挤出异常：{[i['title'] for i in queue_after_new]}")
+            if min(queue_after_new[-1]["seqs"]) <= max_seq_before_merge:
+                raise AssertionError(
+                    f"合并多余页后新信 seq 复用或回退：{queue_after_new[-1]['seqs']} <= {max_seq_before_merge}"
+                )
+            publish_device(data_dir, device_id, config=config, logger=silent_logger)
+            if [item["title"] for item in manifest_items()] != [
+                item["title"] for item in queue_after_new
+            ]:
+                raise AssertionError("合并后新信发布 manifest 与队列不一致")
+
+            # 6) DELETE：从 manifest/队列移除，不补位、不复活，保持顺序
+            delete_queue = client.get(
+                f"/api/v1/admin/devices/{device_id}/queue"
+            ).get_json()["queue"]
+            delete_target = next(
+                item for item in delete_queue if item["title"] == long_title
+            )
+            delete_letter_id = delete_target["letter_id"]
+            delete_seq = delete_target["seqs"][0]
+            if delete_seq != first_long_seq:
+                raise AssertionError(f"多页合并后被删除信 seq 异常：{delete_target}")
+            resp = client.delete(
+                f"/api/v1/admin/devices/{device_id}/queue/{delete_letter_id}"
+            )
+            if resp.status_code != 200:
+                raise AssertionError(f"DELETE 队列成员失败：{resp.status_code} {resp.get_data(as_text=True)}")
+            deleted_body = resp.get_json()
+            deleted_queue = deleted_body["queue"]
+            if (
+                deleted_body.get("ok") is not True
+                or len(deleted_queue) != 9
+                or [item["letter_id"] for item in deleted_queue]
+                != [item["letter_id"] for item in delete_queue if item["letter_id"] != delete_letter_id]
+            ):
+                raise AssertionError(f"DELETE 后队列异常：{deleted_body}")
+            deleted_titles = [item["title"] for item in deleted_queue]
+            if long_title in deleted_titles:
+                raise AssertionError("DELETE 后目标信仍在队列")
+            if any(title in deleted_titles for title in ("队列信 0", "队列信 1", "队列信 2")):
+                raise AssertionError(f"DELETE 后被挤出旧信复活补位：{deleted_titles}")
+            deleted_page_key = (
+                f"flash/love/devices/{device_id}/outbox/pages/{first_long_id}.bin"
+            )
+            if deleted_page_key in objects:
+                raise AssertionError("DELETE 后该信 outbox 页面对象未清理")
+            if deleted_page_key in [
+                f"flash/love/devices/{device_id}/outbox/pages/{item['id']}.bin"
+                for item in manifest_items()
+            ]:
+                raise AssertionError("DELETE 后 manifest 仍引用该信页面")
+            if [item["title"] for item in manifest_items()] != deleted_titles:
+                raise AssertionError("DELETE 后 manifest 与队列不一致")
+
+            conn = sqlite3.connect(str(data_dir / "love.sqlite3"))
+            conn.row_factory = sqlite3.Row
+            gone_rows = conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE device_id = ? AND letter_id = ?",
+                (device_id, delete_letter_id),
+            ).fetchone()[0]
+            tombstone = conn.execute(
+                "SELECT state, text FROM inbox_queue WHERE device_id = ? AND letter_id = ?",
+                (device_id, delete_letter_id),
+            ).fetchone()
+            import_marker = conn.execute(
+                "SELECT 1 FROM oss_imports WHERE oss_key = ?", (long_inbox_key,)
+            ).fetchone()
+            seq_high_water = conn.execute(
+                "SELECT 1 FROM outbox_seq WHERE device_id = ? AND message_id = ?",
+                (device_id, first_long_id),
+            ).fetchone()
+            conn.close()
+            if gone_rows != 0:
+                raise AssertionError("DELETE 后 messages 仍保留该信页面")
+            if tombstone is None or tombstone["state"] != "deleted" or tombstone["text"] != "":
+                raise AssertionError(f"DELETE 后队列墓碑异常：{tombstone and dict(tombstone)}")
+            if import_marker is None:
+                raise AssertionError("DELETE 不应删除 oss_imports 记录（否则 OSS sync 会复活该信）")
+            if seq_high_water is None:
+                raise AssertionError("DELETE 不应回收 outbox_seq 高水位记录")
+            resp = client.delete(
+                f"/api/v1/admin/devices/{device_id}/queue/{delete_letter_id}"
+            )
+            if resp.status_code != 404:
+                raise AssertionError(f"重复 DELETE 应 404：{resp.status_code}")
+
+            # 重复 publish / OSS sync / daemon：不复活已删除或被挤出的信
+            publish_device(data_dir, device_id, config=config, logger=silent_logger)
+            reappeared_sync = sync_device_inbox(
+                data_dir, device_id, config=config, logger=silent_logger
+            )
+            if reappeared_sync["imported"] != 0:
+                raise AssertionError(f"重复 OSS sync 不应重新导入已删除信：{reappeared_sync}")
+            if not run_once(data_dir, device_id, config=config, logger=silent_logger).get("ok"):
+                raise AssertionError("删除后 daemon run_once 失败")
+            after_delete_publish = manifest_items()
+            if [item["title"] for item in after_delete_publish] != deleted_titles:
+                raise AssertionError(
+                    f"重复 publish/sync 复活了旧信：{[i['title'] for i in after_delete_publish]}"
+                )
+            if len(client.get(f"/api/v1/admin/devices/{device_id}/queue").get_json()["queue"]) != 9:
+                raise AssertionError("重复 publish 后队列长度变化")
+
+            # 7) 删除后新信先填满 10 封，再多来一封挤掉当前最旧（不复活历史）
+            resp = client.post(
+                f"/api/v1/invites/{invite}/messages",
+                json={
+                    "text": "删除后补位的新信",
+                    "title": "删除后补位",
+                    "from_label": "妈妈",
+                    "kind": "note",
+                },
+            )
+            if resp.status_code != 201:
+                raise AssertionError(f"删除后新信投递失败：{resp.get_json()}")
+            q_fill = client.get(f"/api/v1/admin/devices/{device_id}/queue").get_json()["queue"]
+            if len(q_fill) != 10 or q_fill[-1]["title"] != "删除后补位":
+                raise AssertionError(f"删除后新信未填满到 10 封：{[i['title'] for i in q_fill]}")
+            publish_device(data_dir, device_id, config=config, logger=silent_logger)
+            if [item["title"] for item in manifest_items()] != [item["title"] for item in q_fill]:
+                raise AssertionError("删除后补位新信未正确发布")
+
+            resp = client.post(
+                f"/api/v1/invites/{invite}/messages",
+                json={
+                    "text": "填满后再来一封新信",
+                    "title": "填满后再来",
+                    "from_label": "妈妈",
+                    "kind": "note",
+                },
+            )
+            if resp.status_code != 201:
+                raise AssertionError(f"第二次新信投递失败：{resp.get_json()}")
+            q_trim = client.get(f"/api/v1/admin/devices/{device_id}/queue").get_json()["queue"]
+            if len(q_trim) != 10 or q_trim[-1]["title"] != "填满后再来":
+                raise AssertionError(f"新信挤掉最旧失败：{[i['title'] for i in q_trim]}")
+            if q_trim[0]["title"] != q_fill[1]["title"]:
+                raise AssertionError("新信未按顺序挤掉当前最旧 member")
+            if any(title in [i["title"] for i in q_trim] for title in ("队列信 0", "队列信 1")):
+                raise AssertionError("新信挤旧后历史被挤出信复活")
+            publish_device(data_dir, device_id, config=config, logger=silent_logger)
+            if [item["title"] for item in manifest_items()] != [item["title"] for item in q_trim]:
+                raise AssertionError("新信挤旧后 manifest 与队列不一致")
+
+            # 8) 与 daemon/publish 并发：锁保证编辑/删除不会旧 manifest 覆盖
+            import concurrent.futures
+
+            concurrent_queue = client.get(
+                f"/api/v1/admin/devices/{device_id}/queue"
+            ).get_json()["queue"]
+            concurrent_target = concurrent_queue[2]
+            concurrent_delete = concurrent_queue[4]
+            errors: list[BaseException] = []
+
+            def _publisher_loop() -> None:
+                try:
+                    for _ in range(3):
+                        publish_device(
+                            data_dir, device_id, config=config, logger=silent_logger
+                        )
+                except BaseException as exc:  # pragma: no cover - 测试收集
+                    errors.append(exc)
+
+            def _daemon_loop() -> None:
+                try:
+                    for _ in range(3):
+                        outcome = run_once(
+                            data_dir, device_id, config=config, logger=silent_logger
+                        )
+                        if not outcome.get("ok"):
+                            errors.append(AssertionError(f"并发 daemon 失败：{outcome}"))
+                except BaseException as exc:  # pragma: no cover - 测试收集
+                    errors.append(exc)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(_publisher_loop)
+                f2 = pool.submit(_daemon_loop)
+                resp = client.patch(
+                    f"/api/v1/admin/devices/{device_id}/queue/{concurrent_target['letter_id']}",
+                    json={
+                        "title": "并发编辑标题",
+                        "from_label": "并发落款",
+                        "text": "并发编辑后的正文，保持顺序。",
+                    },
+                )
+                if resp.status_code != 200:
+                    raise AssertionError(f"并发期间 PATCH 失败：{resp.status_code} {resp.get_json()}")
+                resp = client.delete(
+                    f"/api/v1/admin/devices/{device_id}/queue/{concurrent_delete['letter_id']}"
+                )
+                if resp.status_code != 200:
+                    raise AssertionError(f"并发期间 DELETE 失败：{resp.status_code} {resp.get_json()}")
+                f1.result(timeout=60)
+                f2.result(timeout=60)
+            if errors:
+                raise AssertionError(f"并发 publish/daemon 出错：{errors}")
+            publish_device(data_dir, device_id, config=config, logger=silent_logger)
+            final_queue = client.get(
+                f"/api/v1/admin/devices/{device_id}/queue"
+            ).get_json()["queue"]
+            final_manifest = manifest_items()
+            if [item["title"] for item in final_manifest] != [
+                item["title"] for item in final_queue
+            ]:
+                raise AssertionError(
+                    f"并发后 manifest 未保持编辑/删除结果："
+                    f"{[i['title'] for i in final_manifest]} vs {[i['title'] for i in final_queue]}"
+                )
+            if any(item["letter_id"] == concurrent_delete["letter_id"] for item in final_queue):
+                raise AssertionError("并发后已删除信仍在队列")
+            edited_final = next(
+                item for item in final_queue
+                if item["letter_id"] == concurrent_target["letter_id"]
+            )
+            if (
+                edited_final["title"] != "并发编辑标题"
+                or edited_final["from_label"] != "并发落款"
+                or edited_final["text"] != "并发编辑后的正文，保持顺序。"
+            ):
+                raise AssertionError(f"并发后编辑结果丢失：{edited_final}")
+            manifest_by_id = {item["id"]: item for item in final_manifest}
+            if len(final_manifest) != len(final_queue):
+                raise AssertionError("并发后 manifest 页数与单页队列不一致")
+            for item in final_manifest:
+                page_key = f"flash/love/devices/{device_id}/outbox/pages/{item['id']}.bin"
+                _verify_presign(item["url"], config, page_key)
+                validate_frame(objects[page_key]["data"])
+                if manifest_by_id[item["id"]]["seq"] != item["seq"]:
+                    raise AssertionError("并发后 manifest seq 异常")
+
+            # 9) OSS 未配置：GET 正常，PATCH/DELETE 清晰 503，不修改状态、不崩溃
+            unconfigured_dir = tmp_path / "unconfigured-data"
+            app_unconfigured = create_app(
+                unconfigured_dir, oss_env_file=str(tmp_path / "missing.env")
+            )
+            seed_unconfigured = app_unconfigured.config.get("SEED_INFO")
+            client_unconfigured = app_unconfigured.test_client()
+            unconf_device = seed_unconfigured["device_id"]
+            unconf_invite = seed_unconfigured["invite_token"]
+            resp = client_unconfigured.post(
+                f"/api/v1/invites/{unconf_invite}/messages",
+                json={"text": "未配置 OSS 的信", "title": "未配置", "from_label": "爸爸", "kind": "note"},
+            )
+            if resp.status_code != 201:
+                raise AssertionError("未配置 OSS 时投信不应失败")
+            unconf_letter_id = resp.get_json()["letter_id"]
+            resp = client_unconfigured.get(
+                f"/api/v1/admin/devices/{unconf_device}/queue"
+            )
+            if resp.status_code != 200 or len(resp.get_json()["queue"]) != 1:
+                raise AssertionError(f"未配置 OSS 时 GET queue 应正常：{resp.status_code} {resp.get_json()}")
+            resp = client_unconfigured.patch(
+                f"/api/v1/admin/devices/{unconf_device}/queue/{unconf_letter_id}",
+                json={"text": "未配置 OSS 时编辑"},
+            )
+            if (
+                resp.status_code != 503
+                or "OSS 未配置" not in resp.get_json().get("error", "")
+                or test_ak in resp.get_data(as_text=True)
+                or test_sk in resp.get_data(as_text=True)
+            ):
+                raise AssertionError(f"未配置 OSS PATCH 响应异常：{resp.status_code} {resp.get_json()}")
+            resp = client_unconfigured.delete(
+                f"/api/v1/admin/devices/{unconf_device}/queue/{unconf_letter_id}"
+            )
+            if resp.status_code != 503 or "OSS 未配置" not in resp.get_json().get("error", ""):
+                raise AssertionError(f"未配置 OSS DELETE 响应异常：{resp.status_code} {resp.get_json()}")
+            still_there = client_unconfigured.get(
+                f"/api/v1/admin/devices/{unconf_device}/queue"
+            ).get_json()["queue"]
+            if len(still_there) != 1 or still_there[0]["text"] != "未配置 OSS 的信":
+                raise AssertionError("未配置 OSS 时编辑/删除不应修改持久状态")
+
+            # 10) 已有 DB 迁移/回填：v0.2.4 旧库（无 letter_id / inbox_queue）
+            legacy_dir = tmp_path / "legacy-data"
+            legacy_dir.mkdir()
+            legacy_db = legacy_dir / "love.sqlite3"
+            legacy_device = "860000000000888"
+            multi_title = "多页旧信"
+            multi_text = "\n\n".join(
+                ["这是一封旧的多页信，用来验证环形队列的分组和正文还原。"] * 8
+            )
+            multi_pages = render_pages(multi_text, "爸爸", multi_title)
+            if len(multi_pages) != 2:
+                raise AssertionError(f"迁移测试多页正文应排成 2 页：{len(multi_pages)}")
+            legacy_conn = sqlite3.connect(str(legacy_db))
+            legacy_conn.executescript(
+                """
+                CREATE TABLE devices (
+                    id TEXT PRIMARY KEY, token TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+                CREATE TABLE invites (
+                    token TEXT PRIMARY KEY, device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                    label TEXT NOT NULL DEFAULT '宝贝', revoked INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL);
+                CREATE TABLE messages (
+                    id TEXT PRIMARY KEY, device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                    invite_token TEXT, from_label TEXT NOT NULL, text TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL,
+                    shown_at TEXT, acked_at TEXT, kind TEXT NOT NULL DEFAULT 'message',
+                    title TEXT NOT NULL DEFAULT '', page_no INTEGER NOT NULL DEFAULT 1,
+                    page_count INTEGER NOT NULL DEFAULT 1, loop INTEGER NOT NULL DEFAULT 0,
+                    batch_id TEXT NOT NULL DEFAULT '');
+                CREATE INDEX idx_messages_device_status
+                    ON messages(device_id, status, created_at);
+                CREATE TABLE oss_imports (
+                    oss_key TEXT PRIMARY KEY, device_id TEXT NOT NULL,
+                    source_id TEXT NOT NULL DEFAULT '', message_ids TEXT NOT NULL DEFAULT '[]',
+                    page_count INTEGER NOT NULL DEFAULT 0, imported_at TEXT NOT NULL);
+                CREATE INDEX idx_oss_imports_device ON oss_imports(device_id);
+                CREATE TABLE outbox_seq (
+                    device_id TEXT NOT NULL, message_id TEXT NOT NULL, page_no INTEGER NOT NULL,
+                    seq INTEGER NOT NULL, PRIMARY KEY (device_id, message_id, page_no));
+                CREATE INDEX idx_outbox_seq_device_seq ON outbox_seq(device_id, seq);
+                """
+            )
+            legacy_conn.execute(
+                "INSERT INTO devices (id, token, name, created_at) VALUES (?, ?, ?, ?)",
+                (legacy_device, "dev_legacy", "旧库工牌", "2026-01-01T00:00:00Z"),
+            )
+            legacy_conn.execute(
+                "INSERT INTO invites (token, device_id, label, revoked, created_at) VALUES (?, ?, ?, 0, ?)",
+                ("inv_legacy", legacy_device, "爸爸", "2026-01-01T00:00:00Z"),
+            )
+            for seq_value in range(1, 18):
+                title = f"旧信 {seq_value}" if seq_value <= 7 else f"旧队列信 {seq_value}"
+                msg_id = f"msg_legacy_{seq_value:02d}"
+                legacy_conn.execute(
+                    """
+                    INSERT INTO messages
+                        (id, device_id, from_label, text, status, created_at, kind,
+                         title, page_no, page_count, loop, batch_id)
+                    VALUES (?, ?, '爸爸', ?, 'pending', ?, 'note', ?, 1, 1, 0, ?)
+                    """,
+                    (
+                        msg_id,
+                        legacy_device,
+                        f"历史消息正文 {seq_value}",
+                        f"2026-01-01T00:00:{seq_value:02d}Z",
+                        title,
+                        f"bat_legacy_{seq_value:02d}",
+                    ),
+                )
+                legacy_conn.execute(
+                    "INSERT INTO outbox_seq (device_id, message_id, page_no, seq) VALUES (?, ?, 1, ?)",
+                    (legacy_device, msg_id, seq_value),
+                )
+            legacy_conn.commit()
+            legacy_conn.close()
+            legacy_app = create_app(legacy_dir, seed=False)
+            legacy_client = legacy_app.test_client()
+            resp = legacy_client.get(
+                f"/api/v1/admin/devices/{legacy_device}/queue"
+            )
+            if resp.status_code != 200:
+                raise AssertionError(f"旧库迁移后 GET queue 失败：{resp.status_code} {resp.get_text()}")
+            legacy_queue = resp.get_json()["queue"]
+            if len(legacy_queue) != 10:
+                raise AssertionError(f"旧库迁移后应列出最近 10 封：{len(legacy_queue)}")
+            expected_legacy_titles = [f"旧队列信 {i}" for i in range(8, 18)]
+            if [item["title"] for item in legacy_queue] != expected_legacy_titles:
+                raise AssertionError(
+                    f"旧库迁移队列顺序异常：{[i['title'] for i in legacy_queue]}"
+                )
+            for offset, seq_value in enumerate(range(8, 18)):
+                item = legacy_queue[offset]
+                if (
+                    item["letter_id"] != f"bat_legacy_{seq_value:02d}"
+                    or item["seqs"] != [seq_value]
+                    or item["page_count"] != 1
+                    or item["text"] != f"历史消息正文 {seq_value}"
+                ):
+                    raise AssertionError(f"旧库单页分组/回填异常：{item}")
+            legacy_conn = sqlite3.connect(str(legacy_db))
+            legacy_conn.row_factory = sqlite3.Row
+            missing_letter_ids = legacy_conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE letter_id = '' OR letter_id IS NULL"
+            ).fetchone()[0]
+            state_counts = {
+                row["state"]: row["count"]
+                for row in legacy_conn.execute(
+                    "SELECT state, COUNT(*) AS count FROM inbox_queue GROUP BY state"
+                )
+            }
+            legacy_conn.close()
+            if missing_letter_ids != 0:
+                raise AssertionError("旧库迁移后仍有消息缺少 letter_id")
+            if state_counts != {"active": 10, "evicted": 7}:
+                raise AssertionError(f"旧库迁移环形队列状态异常：{state_counts}")
+            # 重复 init_db 幂等，不改变队列成员/顺序/状态
+            create_app(legacy_dir, seed=False)
+            legacy_again = legacy_client.get(
+                f"/api/v1/admin/devices/{legacy_device}/queue"
+            ).get_json()["queue"]
+            if [i["letter_id"] for i in legacy_again] != [
+                i["letter_id"] for i in legacy_queue
+            ] or [i["seqs"] for i in legacy_again] != [i["seqs"] for i in legacy_queue]:
+                raise AssertionError("旧库重复迁移后队列顺序/seq 变化")
+            # 旧库迁移后新信仍进入环形队列、旧 evicted 不复活
+            resp = legacy_client.post(
+                "/api/v1/invites/inv_legacy/messages",
+                json={"text": "旧库迁移后的新信", "title": "迁移后新信", "from_label": "妈妈", "kind": "note"},
+            )
+            if resp.status_code != 201:
+                raise AssertionError(f"旧库迁移后投信失败：{resp.get_json()}")
+            legacy_new_queue = legacy_client.get(
+                f"/api/v1/admin/devices/{legacy_device}/queue"
+            ).get_json()["queue"]
+            if len(legacy_new_queue) != 10 or legacy_new_queue[-1]["title"] != "迁移后新信":
+                raise AssertionError("旧库迁移后新信未正确入队/挤出")
+            if any(item["title"].startswith("旧信 ") for item in legacy_new_queue):
+                raise AssertionError("旧库迁移后历史被挤出信复活")
+
+            # 旧库多页信分组/回填（同 batch_id 多页合成一封）
+            legacy_multi_dir = tmp_path / "legacy-multi-data"
+            legacy_multi_dir.mkdir()
+            legacy_multi_db = legacy_multi_dir / "love.sqlite3"
+            multi_device = "860000000000889"
+            legacy_multi_conn = sqlite3.connect(str(legacy_multi_db))
+            legacy_multi_conn.executescript(
+                """
+                CREATE TABLE devices (
+                    id TEXT PRIMARY KEY, token TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+                CREATE TABLE messages (
+                    id TEXT PRIMARY KEY, device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                    invite_token TEXT, from_label TEXT NOT NULL, text TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL,
+                    shown_at TEXT, acked_at TEXT, kind TEXT NOT NULL DEFAULT 'message',
+                    title TEXT NOT NULL DEFAULT '', page_no INTEGER NOT NULL DEFAULT 1,
+                    page_count INTEGER NOT NULL DEFAULT 1, loop INTEGER NOT NULL DEFAULT 0,
+                    batch_id TEXT NOT NULL DEFAULT '');
+                CREATE TABLE outbox_seq (
+                    device_id TEXT NOT NULL, message_id TEXT NOT NULL, page_no INTEGER NOT NULL,
+                    seq INTEGER NOT NULL, PRIMARY KEY (device_id, message_id, page_no));
+                """
+            )
+            legacy_multi_conn.execute(
+                "INSERT INTO devices (id, token, name, created_at) VALUES (?, ?, ?, ?)",
+                (multi_device, "dev_legacy_multi", "旧库多页", "2026-01-01T00:00:00Z"),
+            )
+            for page_no, page in enumerate(multi_pages, 1):
+                legacy_multi_conn.execute(
+                    """
+                    INSERT INTO messages
+                        (id, device_id, from_label, text, status, created_at, kind,
+                         title, page_no, page_count, loop, batch_id)
+                    VALUES (?, ?, '爸爸', ?, 'pending', ?, 'note', ?, ?, 2, 0, 'bat_legacy_multi')
+                    """,
+                    (
+                        f"msg_legacy_multi_{page_no}",
+                        multi_device,
+                        page.text,
+                        "2026-01-01T00:01:00Z",
+                        multi_title,
+                        page_no,
+                    ),
+                )
+            legacy_multi_conn.execute(
+                """
+                INSERT INTO messages
+                    (id, device_id, from_label, text, status, created_at, kind,
+                     title, page_no, page_count, loop, batch_id)
+                VALUES
+                    ('msg_legacy_single', ?, '爸爸', '旧库单页正文', 'pending',
+                     '2026-01-01T00:02:00Z', 'note', '旧库单页', 1, 1, 0, 'bat_legacy_single')
+                """,
+                (multi_device,),
+            )
+            for page_no in range(1, len(multi_pages) + 1):
+                legacy_multi_conn.execute(
+                    "INSERT INTO outbox_seq (device_id, message_id, page_no, seq) VALUES (?, ?, ?, ?)",
+                    (multi_device, f"msg_legacy_multi_{page_no}", page_no, page_no),
+                )
+            legacy_multi_conn.execute(
+                "INSERT INTO outbox_seq (device_id, message_id, page_no, seq) VALUES (?, ?, 1, ?)",
+                (multi_device, "msg_legacy_single", len(multi_pages) + 1),
+            )
+            legacy_multi_conn.commit()
+            legacy_multi_conn.close()
+            legacy_multi_app = create_app(legacy_multi_dir, seed=False)
+            legacy_multi_client = legacy_multi_app.test_client()
+            legacy_multi_queue = legacy_multi_client.get(
+                f"/api/v1/admin/devices/{multi_device}/queue"
+            ).get_json()["queue"]
+            if len(legacy_multi_queue) != 2:
+                raise AssertionError(f"旧库多页迁移应分组为 2 封信：{legacy_multi_queue}")
+            migrated_multi = legacy_multi_queue[0]
+            if (
+                migrated_multi["letter_id"] != "bat_legacy_multi"
+                or migrated_multi["seqs"] != [1, 2]
+                or migrated_multi["page_count"] != 2
+                or migrated_multi["title"] != multi_title
+                or "".join(migrated_multi["text"].split()) != "".join(multi_text.split())
+            ):
+                raise AssertionError(f"旧库多页分组/回填异常：{migrated_multi}")
+            if (
+                legacy_multi_queue[1]["letter_id"] != "bat_legacy_single"
+                or legacy_multi_queue[1]["seqs"] != [3]
+                or legacy_multi_queue[1]["page_count"] != 1
+            ):
+                raise AssertionError(f"旧库多页同库单页异常：{legacy_multi_queue[1]}")
+
+            # CLI 启动参数：--env-file 与默认端口 5002 提示
+            help_proc = subprocess.run(
+                [sys.executable, str(SERVER_DIR / "app.py"), "--help"],
+                capture_output=True,
+                text=True,
+                env=_seed_subprocess_env(),
+                timeout=60,
+            )
+            if (
+                help_proc.returncode != 0
+                or "--env-file" not in help_proc.stdout
+                or "5002" not in help_proc.stdout
+            ):
+                raise AssertionError(
+                    f"app.py --help 缺少管理服务参数：{help_proc.stdout}\n{help_proc.stderr}"
+                )
+            notes.append(
+                "本地管理 API（Flash Web 管理环形队列）：GET/PATCH/DELETE 全链路通过；"
+                "旧库 letter_id 回填/分组/最近 10 封迁移通过；编辑保持顺序与 seq、"
+                "单页 172800 点阵与 manifest/outbox 更新、多页合并删多余页、"
+                ">150/空/未知 letter_id 报错、删除不复活旧信且 manifest/sync 幂等、"
+                "删除后新信填满并挤掉最旧、与 daemon/publish 并发锁不丢编辑/删除、"
+                "OSS 未配置 503 不修改状态；app.py --env-file/默认端口 5002 通过"
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+    return notes
+
+
 def _resolve_shell_base(arg_value: str | None) -> Path | None:
     if arg_value:
         return Path(arg_value).expanduser()
@@ -2970,6 +3975,7 @@ def main(argv: list[str] | None = None) -> int:
             long_notes = check_long_and_loop()
             oss_notes = check_oss_inbox()
             outbox_notes = check_oss_outbox()
+            admin_notes = check_admin_queue()
     except (
         AssertionError,
         RenderError,
@@ -2994,6 +4000,9 @@ def main(argv: list[str] | None = None) -> int:
     for line in oss_notes:
         print(f"  - {line}")
     for line in outbox_notes:
+        print(f"  - {line}")
+    print("本地管理 API 自检通过：")
+    for line in admin_notes:
         print(f"  - {line}")
     print(
         f"全部通过：帧大小 {FRAME_BYTES} 字节；缓冲区 {BUFFER_WIDTH}×{BUFFER_HEIGHT}；"

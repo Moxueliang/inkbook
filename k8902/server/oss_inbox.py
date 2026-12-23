@@ -26,6 +26,7 @@ import sqlite3
 import sys
 import time
 import xml.etree.ElementTree as ET
+from contextlib import nullcontext
 from email.utils import formatdate
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -456,6 +457,14 @@ def oss_put_object(
     return url
 
 
+def oss_delete_object(
+    config: dict, key: str, *, timeout: float | None = None
+) -> None:
+    """删除一个 OSS 对象（管理 API 删除信/合并页面后清理 outbox 页面）。"""
+    url = _object_url(config, key)
+    _request(config, "DELETE", url, resource_key=key, timeout=timeout)
+
+
 def parse_inbox_payload(raw: bytes | str, device_id: str) -> dict:
     """校验 Flash inbox JSON，返回规范化后的消息字段。"""
     from render import (
@@ -551,6 +560,7 @@ def sync_device_inbox(
     dry_run: bool = False,
     logger: logging.Logger | None = None,
     timeout: float | None = None,
+    acquire_lock: bool = True,
 ) -> dict:
     """同步一个设备的 OSS inbox 到本地消息队列（按 oss key 幂等去重）。"""
     log = logger or LOGGER
@@ -562,10 +572,37 @@ def sync_device_inbox(
             + "\n可设置环境变量，或写入 .env / ~/.config/flash/oss.env。"
         )
 
+    directory = Path(data_dir).expanduser().resolve()
+    if acquire_lock:
+        from publish_lock import publish_lock
+
+        lock_ctx = publish_lock(directory)
+    else:
+        lock_ctx = nullcontext()
+    with lock_ctx:
+        return _sync_device_inbox_locked(
+            directory,
+            device_id,
+            config=config,
+            dry_run=dry_run,
+            logger=log,
+            timeout=timeout,
+        )
+
+
+def _sync_device_inbox_locked(
+    directory: Path,
+    device_id: str,
+    *,
+    config: dict,
+    dry_run: bool,
+    logger: logging.Logger,
+    timeout: float | None,
+) -> dict:
     from app import _connect, init_db, store_rendered_pages, utc_now
     from render import MAX_TEXT_CHARS, layout_long_pages, RenderError, FontError
 
-    directory = Path(data_dir).expanduser().resolve()
+    log = logger
     init_db(directory)
     db_path = directory / "love.sqlite3"
     images_dir = directory / "images"
@@ -675,6 +712,7 @@ def sync_device_inbox(
                     loop=0,
                     commit=False,
                     written_paths=written,
+                    full_text=payload["text"],
                 )
                 conn.execute(
                     """
@@ -740,13 +778,19 @@ def sync_device_inbox_if_configured(
     *,
     logger: logging.Logger | None = None,
     timeout: float | None = None,
+    acquire_lock: bool = True,
 ) -> dict | None:
     """仅在 OSS 配置齐全时同步；未配置返回 None（供 /next 自动调用）。"""
     config = load_config()
     if not config.get("configured"):
         return None
     return sync_device_inbox(
-        data_dir, device_id, config=config, logger=logger, timeout=timeout
+        data_dir,
+        device_id,
+        config=config,
+        logger=logger,
+        timeout=timeout,
+        acquire_lock=acquire_lock,
     )
 
 

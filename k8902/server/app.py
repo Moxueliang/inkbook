@@ -6,6 +6,8 @@
 - 发信人通过投信链接 /send/<invite_token> 写 1–60 字的信；
 - 服务端用 render.py 渲染成 K8902 的 172800 字节 6 色点阵 .bin 供设备下载；
 - 设备显示成功后 POST ack。
+- 本机回环管理 API（/api/v1/admin/devices/<device_id>/queue）供 Flash Web 服务端
+  代理查看/编辑/删除最近 10 封新信环形队列（默认只绑定 127.0.0.1:5002，无 CORS）。
 
 不包含：生产级鉴权、多用户/账号体系、漂流瓶审核后台、限流、HTTPS 终止、消息定时/过期等。
 """
@@ -47,6 +49,8 @@ from render import (
     render_pages,
     validate_long_text,
 )
+import admin_queue
+import queue_state
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA_DIR = BASE_DIR / "data"
@@ -94,7 +98,8 @@ LANDING_HTML = """<!doctype html>
     <h1>来自爱的信 · K8902 本地服务</h1>
     <p>服务正在运行。请用启动日志或 <code>python3 app.py --list</code> 里的投信链接
        <code>/send/&lt;invite_token&gt;</code> 打开投递页。</p>
-    <p>设备端接口位于 <code>/api/v1/devices/&lt;device_id&gt;/next</code>。</p>
+    <p>设备端接口位于 <code>/api/v1/devices/&lt;device_id&gt;/next</code>；
+       本机管理接口位于 <code>/api/v1/admin/devices/&lt;device_id&gt;/queue</code>。</p>
     <p>这是本地 MVP，不包含生产级鉴权、多用户与漂流瓶审核后台。</p>
   </main>
 </body>
@@ -111,7 +116,7 @@ def data_dir_from_env_or_arg(data_dir: str | Path | None = None) -> Path:
     return Path(raw).expanduser().resolve()
 
 
-def public_base_url(host: str = "127.0.0.1", port: int = 5000) -> str:
+def public_base_url(host: str = "127.0.0.1", port: int = 5002) -> str:
     configured = os.environ.get("LOVE_PUBLIC_URL")
     if configured:
         return configured.rstrip("/")
@@ -161,7 +166,8 @@ def init_db(data_dir: Path) -> None:
                 page_no INTEGER NOT NULL DEFAULT 1,
                 page_count INTEGER NOT NULL DEFAULT 1,
                 loop INTEGER NOT NULL DEFAULT 0,
-                batch_id TEXT NOT NULL DEFAULT ''
+                batch_id TEXT NOT NULL DEFAULT '',
+                letter_id TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_messages_device_status
                 ON messages(device_id, status, created_at);
@@ -184,6 +190,18 @@ def init_db(data_dir: Path) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_outbox_seq_device_seq
                 ON outbox_seq(device_id, seq);
+            CREATE TABLE IF NOT EXISTS inbox_queue (
+                device_id TEXT NOT NULL,
+                letter_id TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'active',
+                position INTEGER NOT NULL DEFAULT 0,
+                text TEXT NOT NULL DEFAULT '',
+                added_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (device_id, letter_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_inbox_queue_device_state
+                ON inbox_queue(device_id, state, position);
             """
         )
         # 兼容旧库：按 PRAGMA table_info 检查缺失列后逐列 ALTER TABLE。
@@ -195,6 +213,7 @@ def init_db(data_dir: Path) -> None:
             ("page_count", "INTEGER NOT NULL DEFAULT 1"),
             ("loop", "INTEGER NOT NULL DEFAULT 0"),
             ("batch_id", "TEXT NOT NULL DEFAULT ''"),
+            ("letter_id", "TEXT NOT NULL DEFAULT ''"),
         )
         for name, declaration in migrations:
             if name not in columns:
@@ -203,6 +222,11 @@ def init_db(data_dir: Path) -> None:
             "CREATE INDEX IF NOT EXISTS idx_messages_device_loop "
             "ON messages(device_id, loop, status)"
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_device_letter "
+            "ON messages(device_id, letter_id, page_no)"
+        )
+        queue_state.migrate_queue_state(conn, max_letters=queue_state.MAX_QUEUE_LETTERS)
         conn.commit()
     finally:
         conn.close()
@@ -357,6 +381,8 @@ def store_rendered_pages(
     loop: int = 0,
     created_at: str | None = None,
     batch_id: str | None = None,
+    letter_id: str | None = None,
+    full_text: str | None = None,
     commit: bool = True,
     written_paths: list[Path] | None = None,
 ) -> dict:
@@ -366,6 +392,7 @@ def store_rendered_pages(
     clean_title = normalize_title(title)
     created_at = created_at or utc_now()
     batch_id = batch_id or ("bat_" + secrets.token_hex(8))
+    letter_id = letter_id or batch_id
     page_count = len(rendered)
     message_ids = ["msg_" + secrets.token_hex(8) for _ in rendered]
     images_dir = Path(images_dir)
@@ -387,8 +414,9 @@ def store_rendered_pages(
                 """
                 INSERT INTO messages
                     (id, device_id, invite_token, from_label, text, status, created_at,
-                     shown_at, acked_at, kind, title, page_no, page_count, loop, batch_id)
-                VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, ?, ?, ?, ?, ?, ?)
+                     shown_at, acked_at, kind, title, page_no, page_count, loop,
+                     batch_id, letter_id)
+                VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     message_id,
@@ -403,7 +431,33 @@ def store_rendered_pages(
                     page_count,
                     int(bool(loop)),
                     batch_id,
+                    letter_id,
                 ),
+            )
+        if int(bool(loop)) == 0:
+            queue_state.assign_page_seqs(
+                db,
+                device_id,
+                [
+                    (message_id, page_no)
+                    for page_no, message_id in enumerate(message_ids, 1)
+                ],
+            )
+            letter_full_text = full_text
+            if letter_full_text is None:
+                if len(rendered) == 1:
+                    letter_full_text = rendered[0][1]
+                else:
+                    letter_full_text = "\n\n".join(
+                        page_text for _frame, page_text in rendered
+                    )
+            queue_state.register_letter(
+                db,
+                device_id=device_id,
+                letter_id=letter_id,
+                full_text=letter_full_text,
+                created_at=created_at,
+                max_letters=queue_state.MAX_QUEUE_LETTERS,
             )
         if commit:
             db.commit()
@@ -424,6 +478,7 @@ def store_rendered_pages(
         "message_ids": message_ids,
         "page_count": page_count,
         "batch_id": batch_id,
+        "letter_id": letter_id,
         "created_at": created_at,
         "image_bytes": len(rendered[0][0]),
     }
@@ -453,6 +508,7 @@ def enqueue_message_pages(
         title=title,
         kind=kind,
         loop=loop,
+        full_text=cleaned,
         commit=True,
     )
 
@@ -498,7 +554,12 @@ def find_sensitive_word(text: str) -> str | None:
     return None
 
 
-def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
+def create_app(
+    data_dir: str | Path | None = None,
+    seed: bool = True,
+    *,
+    oss_env_file: str | Path | None = None,
+) -> Flask:
     directory = data_dir_from_env_or_arg(data_dir)
     init_db(directory)
 
@@ -509,6 +570,7 @@ def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
         IMAGES_DIR=directory / "images",
         MAX_CONTENT_LENGTH=256 * 1024,
         SEED_INFO=None,
+        OSS_ENV_FILE=oss_env_file,
     )
     if seed:
         app.config["SEED_INFO"] = seed_demo_if_empty(directory)
@@ -676,6 +738,7 @@ def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
             message_ids=result["message_ids"],
             page_count=result["page_count"],
             batch_id=result["batch_id"],
+            letter_id=result["letter_id"],
             device_id=invite["device_id"],
             from_label=label,
             title=title,
@@ -688,6 +751,83 @@ def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
         )
         response.status_code = 201
         return no_store(response)
+
+    def _admin_guard():
+        addr = (request.remote_addr or "").strip()
+        allowed = ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost")
+        if addr and addr not in allowed:
+            return jsonify(error="管理 API 仅允许本机回环访问。"), 403
+        return None
+
+    @app.get("/api/v1/admin/devices/<device_id>/queue")
+    def admin_get_queue(device_id: str):
+        guard = _admin_guard()
+        if guard is not None:
+            return guard
+        try:
+            payload = admin_queue.get_queue(
+                Path(current_app.config["DATA_DIR"]),
+                device_id,
+                max_letters=queue_state.MAX_QUEUE_LETTERS,
+            )
+        except admin_queue.AdminError as exc:
+            return jsonify(error=exc.message), exc.status
+        except Exception as exc:
+            current_app.logger.exception("读取管理队列失败")
+            return jsonify(error=f"读取队列失败：{exc}"), 500
+        return no_store(jsonify(payload))
+
+    @app.patch("/api/v1/admin/devices/<device_id>/queue/<letter_id>")
+    def admin_patch_queue_letter(device_id: str, letter_id: str):
+        guard = _admin_guard()
+        if guard is not None:
+            return guard
+        if not DEVICE_ID_RE.match(device_id):
+            return jsonify(error="设备不存在。"), 404
+        payload = request.get_json(silent=True)
+        try:
+            result = admin_queue.edit_letter(
+                Path(current_app.config["DATA_DIR"]),
+                device_id,
+                letter_id,
+                payload,
+                env_file=current_app.config.get("OSS_ENV_FILE"),
+                max_letters=queue_state.MAX_QUEUE_LETTERS,
+                logger=current_app.logger,
+            )
+        except admin_queue.AdminError as exc:
+            return jsonify(error=exc.message), exc.status
+        except TimeoutError as exc:
+            return jsonify(error=str(exc)), 503
+        except Exception as exc:
+            current_app.logger.exception("编辑队列信件失败")
+            return jsonify(error=f"编辑失败：{exc}"), 500
+        return no_store(jsonify(result))
+
+    @app.delete("/api/v1/admin/devices/<device_id>/queue/<letter_id>")
+    def admin_delete_queue_letter(device_id: str, letter_id: str):
+        guard = _admin_guard()
+        if guard is not None:
+            return guard
+        if not DEVICE_ID_RE.match(device_id):
+            return jsonify(error="设备不存在。"), 404
+        try:
+            result = admin_queue.delete_letter(
+                Path(current_app.config["DATA_DIR"]),
+                device_id,
+                letter_id,
+                env_file=current_app.config.get("OSS_ENV_FILE"),
+                max_letters=queue_state.MAX_QUEUE_LETTERS,
+                logger=current_app.logger,
+            )
+        except admin_queue.AdminError as exc:
+            return jsonify(error=exc.message), exc.status
+        except TimeoutError as exc:
+            return jsonify(error=str(exc)), 503
+        except Exception as exc:
+            current_app.logger.exception("删除队列信件失败")
+            return jsonify(error=f"删除失败：{exc}"), 500
+        return no_store(jsonify(result))
 
     @app.get("/api/v1/devices/<device_id>/next")
     def next_message(device_id: str):
@@ -877,8 +1017,18 @@ def print_seed_info(info: dict | None, data_dir: Path, base_url: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="来自爱的信 · K8902 本地 MVP 服务端")
     parser.add_argument("--host", default=os.environ.get("LOVE_HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.environ.get("LOVE_PORT", "5000")))
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("LOVE_PORT", "5002")),
+        help="监听端口（默认 5002；本机管理 API 建议 127.0.0.1:5002）",
+    )
     parser.add_argument("--data-dir", default=os.environ.get("LOVE_DATA_DIR"))
+    parser.add_argument(
+        "--env-file",
+        default=None,
+        help="指定 OSS env 文件（如 ~/.config/flash/oss.env；也可用 LOVE_OSS_ENV_FILE）",
+    )
     parser.add_argument("--list", action="store_true", help="列出本地设备与投信链接（含 token，仅本地调试）")
     parser.add_argument("--create-device", metavar="DEVICE_ID", help="手工创建设备，例如 IMEI")
     parser.add_argument("--name", default="", help="配合 --create-device 的设备名称")
@@ -918,8 +1068,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  投信页面:     {base_url}/send/{info['invite_token']}")
         return 0
 
-    app = create_app(data_dir)
+    app = create_app(data_dir, oss_env_file=args.env_file)
     print_seed_info(app.config.get("SEED_INFO"), data_dir, base_url)
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print(
+            "提示：管理 API 仅接受本机回环请求；如需 Flash Web 代理调用，"
+            "建议只用 --host 127.0.0.1 --port 5002 启动本机管理服务。",
+            file=sys.stderr,
+        )
     debug = os.environ.get("LOVE_DEBUG", "").strip().lower() in ("1", "true", "yes")
     app.run(host=args.host, port=args.port, debug=debug, threaded=True)
     return 0

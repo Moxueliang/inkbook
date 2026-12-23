@@ -15,10 +15,10 @@ return {
     MANIFEST_URL = "",
 
     -- 自建服务地址，不要以 / 结尾。本地调试可用局域网 IP，例如：
-    --   http://192.168.1.20:5000
+    --   http://192.168.1.20:5002
     -- 正式部署建议使用 HTTPS 域名。
     -- （仅在 MANIFEST_URL 为空、使用旧服务端模式时需要）
-    BASE_URL = "http://127.0.0.1:5000",
+    BASE_URL = "http://127.0.0.1:5002",
 
     -- 服务端为该设备生成的 token（python3 app.py --list 或创建设备时可看到）。
     -- 请求会带 Authorization: Bearer <DEVICE_TOKEN>。

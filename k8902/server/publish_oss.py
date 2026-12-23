@@ -17,7 +17,8 @@ manifest.json：
 - loop：kind=daughter / loop=1 的循环队列（按入队顺序一页接一页循环）；
 - inbox：普通/OSS 来信 loop=0，seq 是持久化在 DB outbox_seq 表的单调递增序号，
   默认只保留最近 MAX_QUEUE_LETTERS（10）封新信组成的环形队列（整封保留全部分页，
-  不会把多页长信截断），更旧的信从 manifest.inbox 剔除但 DB/outbox 历史对象保留；
+  不会把多页长信截断）；队列成员/被挤出/被删除状态持久化在 DB inbox_queue 表，
+  更旧或已删除的信从 manifest.inbox 剔除但 DB/outbox 历史对象保留；
 - url 均为长期 HTTPS 预签名 URL（默认 10 年，可用 --expires-days 调整）。
 """
 from __future__ import annotations
@@ -28,6 +29,7 @@ import logging
 import os
 import sqlite3
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 SERVER_DIR = Path(__file__).resolve().parent
@@ -67,13 +69,19 @@ def _render_page_bytes(conn: sqlite3.Connection, row: sqlite3.Row) -> bytes:
         if rendered:
             return rendered[0][0]
 
-    batch_id = row["batch_id"] or ""
-    if batch_id:
+    letter_id = ""
+    try:
+        letter_id = row["letter_id"] or ""
+    except (IndexError, KeyError):
+        letter_id = ""
+    if not letter_id:
+        letter_id = row["batch_id"] or ""
+    if letter_id:
         batch_rows = conn.execute(
             "SELECT text, page_no FROM messages "
-            "WHERE device_id = ? AND batch_id = ? "
+            "WHERE device_id = ? AND letter_id = ? "
             "ORDER BY page_no ASC, rowid ASC",
-            (row["device_id"], batch_id),
+            (row["device_id"], letter_id),
         ).fetchall()
     else:
         batch_rows = conn.execute(
@@ -171,13 +179,15 @@ def publish_device(
     prefix: str | None = None,
     env_file: str | None = None,
     logger: logging.Logger | None = None,
+    acquire_lock: bool = True,
 ) -> dict:
     """把设备的新来信队列发布到 OSS outbox。
 
     默认只发布 loop=0 的新信（Flash inbox/新投递），manifest.loop 默认为空；
     如显式传 include_loop=True 才把 DB 中 loop=1 的循环队列也发布进去。
-    manifest.inbox 只保留最近 max_letters 封新信（默认 10），按“信”为单位整封保留
-    全部分页，更旧的信不再出现在 manifest.inbox（不删除 DB/outbox 历史对象）。
+    manifest.inbox 只发布 DB inbox_queue 中 active 的最近 max_letters 封新信
+    （默认 10），按“信”为单位整封保留全部分页；被挤出/删除的信不会因为重复
+    publish 或临时调整 --max-letters 而复活。
     """
     log = logger or LOGGER
     from app import _connect, init_db, utc_now
@@ -210,6 +220,39 @@ def publish_device(
         )
 
     directory = Path(data_dir).expanduser().resolve()
+    if acquire_lock:
+        from publish_lock import publish_lock
+
+        lock_ctx = publish_lock(directory)
+    else:
+        lock_ctx = nullcontext()
+    with lock_ctx:
+        return _publish_device_locked(
+            directory,
+            device_id,
+            config=config,
+            expires_days=days,
+            expires_seconds=expires_seconds,
+            queue_letters=queue_letters,
+            include_loop=include_loop,
+            logger=log,
+        )
+
+
+def _publish_device_locked(
+    directory: Path,
+    device_id: str,
+    *,
+    config: dict,
+    expires_days: int,
+    expires_seconds: int,
+    queue_letters: int,
+    include_loop: bool,
+    logger: logging.Logger,
+) -> dict:
+    log = logger
+    from app import _connect, init_db, utc_now
+
     init_db(directory)
     images_dir = directory / "images"
     conn = _connect(directory / "love.sqlite3")
@@ -222,7 +265,7 @@ def publish_device(
 
         base_select = (
             "SELECT id, device_id, from_label, text, title, page_no, page_count, "
-            "loop, batch_id, created_at FROM messages "
+            "loop, batch_id, letter_id, created_at FROM messages "
             "WHERE device_id = ? AND loop = ? ORDER BY created_at ASC, rowid ASC"
         )
         loop_rows = (
@@ -230,7 +273,6 @@ def publish_device(
             if include_loop
             else []
         )
-        inbox_rows = conn.execute(base_select, (device_id, 0)).fetchall()
 
         page_uploads: list[tuple[str, bytes]] = []
         loop_items: list[dict] = []
@@ -241,56 +283,55 @@ def publish_device(
             page_uploads.append((page_key, data))
             loop_items.append(_page_item(row, url))
 
-        seq_map: dict[tuple[str, int], int] = {}
-        max_seq = 0
-        for item in conn.execute(
-            "SELECT message_id, page_no, seq FROM outbox_seq WHERE device_id = ?",
-            (device_id,),
-        ):
-            page_no = max(1, int(item["page_no"] or 1))
-            seq_value = int(item["seq"])
-            seq_map[(item["message_id"], page_no)] = seq_value
-            if seq_value > max_seq:
-                max_seq = seq_value
+        from queue_state import (
+            active_letter_entries,
+            assign_page_seqs,
+            letter_pages,
+            page_seq_map,
+        )
 
-        new_seq_rows: list[tuple[str, str, int, int]] = []
-        inbox_records: list[dict] = []
-        for row in inbox_rows:
-            page_no = max(1, int(row["page_no"] or 1))
-            key = (row["id"], page_no)
-            seq_value = seq_map.get(key)
-            if seq_value is None:
-                max_seq += 1
-                seq_value = max_seq
-                seq_map[key] = seq_value
-                new_seq_rows.append((device_id, row["id"], page_no, seq_value))
-            inbox_records.append({"row": row, "seq": seq_value})
-
-        batches: list[dict] = []
-        batch_map: dict[str, dict] = {}
-        for record in inbox_records:
-            row = record["row"]
-            batch_key = row["batch_id"] or f"msg:{row['id']}"
-            batch = batch_map.get(batch_key)
-            if batch is None:
-                batch = {"key": batch_key, "pages": []}
-                batch_map[batch_key] = batch
-                batches.append(batch)
-            batch["pages"].append(record)
-        for batch in batches:
-            batch["pages"].sort(key=lambda rec: rec["seq"])
-        batches.sort(key=lambda b: max(rec["seq"] for rec in b["pages"]))
-
-        # 环形队列只保留最近 max_letters 封“新信”：按入队顺序取最后几封，
-        # 整封保留全部分页（不按页数截断多页长信），剔除更旧的信。
-        if len(batches) > queue_letters:
-            selected_batches = batches[-queue_letters:]
+        # 持久环形队列：只发布 active 成员（被挤出/删除的信永不补位复活）。
+        # max_letters 只限制本次 manifest 展示的最近 N 封；不改变持久队列成员，
+        # 因此临时用 --max-letters 缩小发布不会造成旧信复活或成员丢失。
+        queue_entries = active_letter_entries(conn, device_id)
+        if len(queue_entries) > queue_letters:
+            selected_entries = queue_entries[-queue_letters:]
         else:
-            selected_batches = list(batches)
+            selected_entries = list(queue_entries)
+
+        seq_map = page_seq_map(conn, device_id)
+        selected_records: list[dict] = []
+        missing_seq_pages: list[tuple[str, int]] = []
+        selected_letter_ids: set[str] = set()
+        for entry in selected_entries:
+            pages = letter_pages(conn, device_id, entry["letter_id"])
+            if not pages:
+                continue
+            selected_letter_ids.add(entry["letter_id"])
+            for row in pages:
+                page_no = max(1, int(row["page_no"] or 1))
+                key = (row["id"], page_no)
+                seq_value = seq_map.get(key)
+                if seq_value is None:
+                    missing_seq_pages.append(key)
+                selected_records.append({"row": row, "seq": seq_value, "key": key})
+
+        if missing_seq_pages:
+            assign_page_seqs(conn, device_id, missing_seq_pages)
+            seq_map = page_seq_map(conn, device_id)
+            for record in selected_records:
+                if record["seq"] is None:
+                    record["seq"] = seq_map.get(record["key"])
         selected_records = [
-            record for batch in selected_batches for record in batch["pages"]
+            record for record in selected_records if record["seq"] is not None
         ]
-        selected_records.sort(key=lambda rec: rec["seq"])
+        selected_records.sort(key=lambda rec: int(rec["seq"]))
+
+        total_pages_row = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE device_id = ? AND loop = 0",
+            (device_id,),
+        ).fetchone()
+        inbox_total_pages = int(total_pages_row[0] or 0)
 
         inbox_items: list[dict] = []
         for record in selected_records:
@@ -318,13 +359,7 @@ def publish_device(
         ).encode("utf-8")
         oss_put_object(config, manifest_key, manifest_bytes, "application/json")
 
-        if new_seq_rows:
-            conn.executemany(
-                "INSERT OR REPLACE INTO outbox_seq "
-                "(device_id, message_id, page_no, seq) VALUES (?, ?, ?, ?)",
-                new_seq_rows,
-            )
-            conn.commit()
+        conn.commit()
 
         return {
             "device_id": device_id,
@@ -336,11 +371,11 @@ def publish_device(
             "pages_uploaded": len(page_uploads),
             "loop_pages": len(loop_items),
             "inbox_pages": len(inbox_items),
-            "inbox_total_pages": len(inbox_records),
-            "inbox_kept_notes": len(selected_batches),
-            "inbox_trimmed_pages": len(inbox_records) - len(inbox_items),
+            "inbox_total_pages": inbox_total_pages,
+            "inbox_kept_notes": len(selected_letter_ids),
+            "inbox_trimmed_pages": max(0, inbox_total_pages - len(inbox_items)),
             "max_letters": queue_letters,
-            "expires_days": days,
+            "expires_days": expires_days,
             "include_loop": bool(include_loop),
         }
     finally:
