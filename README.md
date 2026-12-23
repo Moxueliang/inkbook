@@ -45,7 +45,8 @@ K8902 适配版本 v0.2.6 已可烧录，真机已验证 A02 Fast v3 快刷与�
 `Flash 写/推送` → `OSS 收件箱` → `本机 love_local_daemon 渲染入队` → `OSS outbox` → `墨水屏直读刷屏`
 
 <p align="center"><img src="docs/inkbook-web-write.png" width="720" alt="Flash Web 端写信并点击「墨水屏」发送"></p>
-<p align="center"><sub>Flash Web 端写完信，点一下「墨水屏」就寄到屏幕</sub></p>
+<p align="center"><img src="docs/inkbook-phone-write.jpg" width="380" alt="Flash 手机端写完信，点「墨水屏」发送"></p>
+<p align="center"><sub>Flash Web 端 / 手机端写完信，点一下「墨水屏」就寄到屏幕</sub></p>
 
 - **硬件**：合宙 K8902（Air780EHM + JD7601 3.7 英寸六色墨水屏 + LuatOS Lua 5.3）。
 - **投递**：手机 Flash（APK / Web）一键「墨水屏」推送，把信写入 OSS 收件箱。
