@@ -10,13 +10,22 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import hmac
 import json
+import logging
 import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import xml.etree.ElementTree as ET
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from PIL import Image, ImageChops
 
@@ -38,6 +47,12 @@ sys.path.insert(0, str(SERVER_DIR))
 
 import render as render_module  # noqa: E402
 from app import create_app  # noqa: E402
+from oss_inbox import (  # noqa: E402
+    OssError,
+    inbox_prefix as oss_inbox_prefix,
+    load_config as load_oss_config,
+    sync_device_inbox,
+)
 from render import (  # noqa: E402
     BODY_MAX_LINES,
     BODY_MAX_WIDTH,
@@ -1083,6 +1098,589 @@ def check_long_and_loop() -> list[str]:
     return notes
 
 
+@contextmanager
+def _isolated_oss_env():
+    """避免测试误读宿主机的真实 OSS 配置/密钥。"""
+    saved = {
+        key: value
+        for key, value in os.environ.items()
+        if key.startswith(("LOVE_OSS_", "FLASH_OSS_"))
+    }
+    for key in saved:
+        os.environ.pop(key, None)
+    with tempfile.TemporaryDirectory(prefix="love-oss-env-") as env_tmp:
+        os.environ["LOVE_OSS_ENV_FILE"] = str(Path(env_tmp) / "no-such.env")
+        try:
+            yield
+        finally:
+            for key in list(os.environ):
+                if key.startswith(("LOVE_OSS_", "FLASH_OSS_")):
+                    os.environ.pop(key, None)
+            os.environ.update(saved)
+
+
+def check_oss_inbox() -> list[str]:
+    notes: list[str] = []
+    test_ak = "test-ak"
+    test_sk = "test-sk"
+    test_bucket = "love-test-bucket"
+
+    with tempfile.TemporaryDirectory(prefix="love-oss-") as tmp:
+        tmp_path = Path(tmp)
+        app = create_app(tmp)
+        seed = app.config.get("SEED_INFO")
+        if not seed:
+            raise AssertionError("空数据库没有自动生成示例设备与邀请码")
+        device_id = seed["device_id"]
+        token = seed["device_token"]
+        invite = seed["invite_token"]
+        auth = {"Authorization": f"Bearer {token}"}
+
+        # 配置读取：.env（FLASH_* 兼容）、环境变量 fallback、LOVE_* 优先
+        env_file = tmp_path / "flash.env"
+        env_file.write_text(
+            "FLASH_OSS_AK=file-ak\n"
+            "FLASH_OSS_SK=file-sk\n"
+            "FLASH_OSS_BUCKET=file-bucket\n"
+            "FLASH_OSS_ENDPOINT=https://oss-cn-beijing.aliyuncs.com\n"
+            "FLASH_OSS_PREFIX=flash\n",
+            encoding="utf-8",
+        )
+        cfg_file = load_oss_config(env_file=str(env_file))
+        if not (
+            cfg_file["configured"]
+            and cfg_file["ak"] == "file-ak"
+            and cfg_file["sk"] == "file-sk"
+            and cfg_file["bucket"] == "file-bucket"
+            and cfg_file["prefix"] == "flash"
+        ):
+            raise AssertionError(f"Flash oss.env 兼容读取失败：{cfg_file.get('missing')}")
+
+        os.environ["FLASH_OSS_AK"] = "env-ak"
+        os.environ["FLASH_OSS_SK"] = "env-sk"
+        os.environ["FLASH_OSS_BUCKET"] = "env-bucket"
+        os.environ["FLASH_OSS_ENDPOINT"] = "https://oss-cn-beijing.aliyuncs.com"
+        os.environ["FLASH_OSS_PREFIX"] = "flash"
+        cfg_flash = load_oss_config()
+        if not (cfg_flash["configured"] and cfg_flash["ak"] == "env-ak"):
+            raise AssertionError("FLASH_OSS_* 环境变量 fallback 失败")
+        for key in list(os.environ):
+            if key.startswith("FLASH_OSS_"):
+                os.environ.pop(key, None)
+
+        class MockOssHandler(BaseHTTPRequestHandler):
+            objects: dict[str, dict] = {}
+            requests: list[dict] = []
+            ak = test_ak
+            sk = test_sk
+            bucket = test_bucket
+
+            def log_message(self, fmt, *args):  # noqa: A003
+                return
+
+            def _send(self, status: int, body: bytes = b"", content_type: str = "application/xml"):
+                self.send_response(status)
+                if content_type:
+                    self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def _check_auth(self, method: str, resource: str, content_type: str = "") -> bool:
+                date = self.headers.get("Date", "")
+                to_sign = f"{method}\n\n{content_type}\n{date}\n{resource}"
+                digest = hmac.new(
+                    self.sk.encode("utf-8"), to_sign.encode("utf-8"), hashlib.sha1
+                ).digest()
+                expected = f"OSS {self.ak}:{base64.b64encode(digest).decode('ascii')}"
+                ok = bool(date) and self.headers.get("Authorization") == expected
+                MockOssHandler.requests.append(
+                    {
+                        "method": method,
+                        "resource": resource,
+                        "auth_ok": ok,
+                        "content_type": content_type,
+                    }
+                )
+                if not ok:
+                    self._send(
+                        403,
+                        b"<Error><Code>SignatureDoesNotMatch</Code></Error>",
+                    )
+                return ok
+
+            def do_GET(self):
+                parsed = urlsplit(self.path)
+                path = unquote(parsed.path)
+                bucket_root = f"/{self.bucket}"
+                if path in (bucket_root, bucket_root + "/"):
+                    if not self._check_auth("GET", f"/{self.bucket}/"):
+                        return
+                    query = parse_qs(parsed.query)
+                    prefix = query.get("prefix", [""])[0]
+                    marker = query.get("marker", [""])[0]
+                    try:
+                        max_keys = int(query.get("max-keys", ["1000"])[0])
+                    except ValueError:
+                        max_keys = 1000
+                    items = sorted(
+                        (
+                            (key, meta)
+                            for key, meta in MockOssHandler.objects.items()
+                            if key.startswith(prefix)
+                        ),
+                        key=lambda pair: (pair[1]["last_modified"], pair[0]),
+                    )
+                    if marker:
+                        items = [pair for pair in items if pair[0] > marker]
+                    truncated = len(items) > max_keys
+                    page_items = items[:max_keys]
+                    root = ET.Element("ListBucketResult")
+                    for key, meta in page_items:
+                        contents = ET.SubElement(root, "Contents")
+                        ET.SubElement(contents, "Key").text = key
+                        ET.SubElement(contents, "LastModified").text = meta["last_modified"]
+                        ET.SubElement(contents, "Size").text = str(len(meta["data"]))
+                    ET.SubElement(root, "IsTruncated").text = (
+                        "true" if truncated else "false"
+                    )
+                    if truncated and page_items:
+                        ET.SubElement(root, "NextMarker").text = page_items[-1][0]
+                    self._send(200, ET.tostring(root, encoding="utf-8"))
+                    return
+                if path.startswith(bucket_root + "/"):
+                    key = path[len(bucket_root) + 1 :]
+                    if not self._check_auth("GET", f"/{self.bucket}/{key}"):
+                        return
+                    meta = MockOssHandler.objects.get(key)
+                    if meta is None:
+                        self._send(404, b"<Error><Code>NoSuchKey</Code></Error>")
+                        return
+                    self._send(200, meta["data"], "application/json")
+                    return
+                self._send(404, b"<Error><Code>NotFound</Code></Error>")
+
+            def do_PUT(self):
+                parsed = urlsplit(self.path)
+                path = unquote(parsed.path)
+                bucket_root = f"/{self.bucket}"
+                if not path.startswith(bucket_root + "/"):
+                    self._send(404, b"<Error><Code>NotFound</Code></Error>")
+                    return
+                key = path[len(bucket_root) + 1 :]
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or 0)
+                except ValueError:
+                    length = 0
+                data = self.rfile.read(length)
+                content_type = self.headers.get("Content-Type", "")
+                if not self._check_auth("PUT", f"/{self.bucket}/{key}", content_type):
+                    return
+                MockOssHandler.objects[key] = {
+                    "data": data,
+                    "last_modified": "2026-12-20T10:10:00.000Z",
+                }
+                self._send(200, b"ok", "text/plain")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), MockOssHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        silent_logger = logging.getLogger("love.selftest.oss")
+        silent_logger.disabled = True
+        silent_logger.propagate = False
+        old_logger_disabled = app.logger.disabled
+        app.logger.disabled = True
+        old_endpoint = os.environ.get("LOVE_OSS_ENDPOINT")
+        old_timeout = os.environ.get("LOVE_OSS_TIMEOUT")
+        try:
+            os.environ["LOVE_OSS_ACCESS_KEY_ID"] = test_ak
+            os.environ["LOVE_OSS_ACCESS_KEY_SECRET"] = test_sk
+            os.environ["LOVE_OSS_BUCKET"] = test_bucket
+            os.environ["LOVE_OSS_ENDPOINT"] = f"http://127.0.0.1:{port}"
+            os.environ["LOVE_OSS_PREFIX"] = "flash"
+            os.environ["FLASH_OSS_AK"] = "should-not-win"
+            cfg = load_oss_config()
+            if cfg["ak"] != test_ak or cfg["prefix"] != "flash":
+                raise AssertionError("LOVE_OSS_* 未优先于 FLASH_OSS_*")
+            os.environ.pop("FLASH_OSS_AK", None)
+
+            prefix = oss_inbox_prefix(cfg, device_id)
+            if prefix != f"flash/love/devices/{device_id}/inbox/":
+                raise AssertionError(f"OSS inbox prefix 不对：{prefix}")
+
+            long_text = (
+                "子童，周末快乐！这是通过 OSS 收件箱送来的长信，会自动分页成多屏。\n\n"
+                + "写信是很奇妙的，它可以把心里的话留下来，也可以让想念的人读到。"
+                "你可以写下今天吃到的好吃的，也可以写下你在学校遇到的朋友。"
+                "爸爸会把这些信一封一封收好，等下次见面的时候慢慢讲给你听。"
+                "记得好好吃饭，记得早点睡觉，记得抬头看看天上的云。"
+                "\n\n永远爱你的爸爸"
+            )
+            MockOssHandler.objects = {
+                prefix + "1797940000000-note1.json": {
+                    "data": json.dumps(
+                        {
+                            "id": "note1",
+                            "device": device_id,
+                            "title": "OSS 长文笔记",
+                            "from_label": "爸爸",
+                            "text": long_text,
+                            "kind": "note",
+                            "created": 1797940000000,
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8"),
+                    "last_modified": "2026-12-20T10:00:00.000Z",
+                },
+                prefix + "1797940000001-bad.json": {
+                    "data": b"{this is not json",
+                    "last_modified": "2026-12-20T10:00:30.000Z",
+                },
+                prefix + "1797940000002-note2.json": {
+                    "data": json.dumps(
+                        {
+                            "id": "note2",
+                            "device": device_id,
+                            "title": "OSS 短笔记",
+                            "from_label": "自己",
+                            "text": "记得喝水，今天也要好好吃饭。",
+                            "kind": "note",
+                            "created": 1797940000002,
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8"),
+                    "last_modified": "2026-12-20T10:02:00.000Z",
+                },
+                prefix + "1797940000003-wrong-device.json": {
+                    "data": json.dumps(
+                        {
+                            "id": "wrong",
+                            "device": "other-device",
+                            "title": "设备不匹配",
+                            "from_label": "自己",
+                            "text": "不应入队",
+                            "kind": "note",
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8"),
+                    "last_modified": "2026-12-20T10:02:30.000Z",
+                },
+                prefix + "1797940000004-notjson.txt": {
+                    "data": b"not a json object",
+                    "last_modified": "2026-12-20T10:02:40.000Z",
+                },
+            }
+            MockOssHandler.requests = []
+
+            dry = sync_device_inbox(tmp, device_id, dry_run=True, logger=silent_logger)
+            if not dry["dry_run"] or dry["listed"] != 5:
+                raise AssertionError(f"OSS dry-run 统计异常：{dry}")
+            if [item["key"] for item in dry["would_import"]] != [
+                prefix + "1797940000000-note1.json",
+                prefix + "1797940000002-note2.json",
+            ]:
+                raise AssertionError(f"OSS dry-run 待入队对象异常：{dry['would_import']}")
+            if dry["skipped"] != 3:
+                raise AssertionError(f"OSS dry-run 坏对象跳过数量异常：{dry['skipped']}")
+            conn = sqlite3.connect(str(tmp_path / "love.sqlite3"))
+            if conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] != 0:
+                raise AssertionError("OSS dry-run 不应写入消息")
+            if conn.execute("SELECT COUNT(*) FROM oss_imports").fetchone()[0] != 0:
+                raise AssertionError("OSS dry-run 不应写入 oss_imports")
+            conn.close()
+
+            # /next 自动同步 OSS inbox，并按 LastModified/Key 顺序入队
+            client = app.test_client()
+            resp = client.get(f"/api/v1/devices/{device_id}/next", headers=auth)
+            assert resp.status_code == 200, resp.get_data(as_text=True)
+            body = resp.get_json()
+            if not (
+                body["title"] == "OSS 长文笔记"
+                and body["kind"] == "note"
+                and body["from_label"] == "爸爸"
+                and body["page_no"] == 1
+                and body["page_count"] >= 2
+            ):
+                raise AssertionError(f"OSS 长信 /next 字段异常：{body}")
+            image_resp = client.get(body["image_url"], headers=auth)
+            assert image_resp.status_code == 200 and len(image_resp.get_data()) == FRAME_BYTES
+            validate_frame(image_resp.get_data())
+
+            conn = sqlite3.connect(str(tmp_path / "love.sqlite3"))
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT id, title, kind, loop, page_no, page_count, from_label "
+                "FROM messages WHERE device_id = ? ORDER BY created_at, rowid",
+                (device_id,),
+            ).fetchall()
+            imports = conn.execute(
+                "SELECT oss_key, source_id, page_count FROM oss_imports ORDER BY oss_key"
+            ).fetchall()
+            conn.close()
+            long_pages = body["page_count"]
+            if len(rows) != long_pages + 1:
+                raise AssertionError(f"OSS 同步消息条数异常：{len(rows)} vs {long_pages + 1}")
+            if rows[0]["title"] != "OSS 长文笔记" or rows[-1]["title"] != "OSS 短笔记":
+                raise AssertionError("OSS 同步入队顺序不对")
+            for row in rows:
+                if row["kind"] != "note" or row["loop"] != 0:
+                    raise AssertionError(f"OSS 同步消息字段异常：{dict(row)}")
+            if [row["oss_key"] for row in imports] != [
+                prefix + "1797940000000-note1.json",
+                prefix + "1797940000002-note2.json",
+            ]:
+                raise AssertionError("oss_imports 去重记录异常")
+            if not MockOssHandler.requests or not all(
+                req["auth_ok"] for req in MockOssHandler.requests
+            ):
+                raise AssertionError("OSS V1 签名校验未通过")
+            if not any(
+                req["method"] == "GET" and req["resource"] == f"/{test_bucket}/"
+                for req in MockOssHandler.requests
+            ):
+                raise AssertionError("未观察到 ListObjects 请求")
+
+            # 逐页 next -> ack -> 204（loop=0）
+            for row in rows:
+                resp = client.get(f"/api/v1/devices/{device_id}/next", headers=auth)
+                assert resp.status_code == 200
+                page = resp.get_json()
+                if page["message_id"] != row["id"] or page["page_no"] != row["page_no"]:
+                    raise AssertionError("OSS 消息逐页 /next 顺序异常")
+                ack = client.post(
+                    f"/api/v1/devices/{device_id}/messages/{row['id']}/ack",
+                    headers=auth,
+                    json={"shown_seconds": 30},
+                )
+                assert ack.status_code == 200
+            resp = client.get(f"/api/v1/devices/{device_id}/next", headers=auth)
+            assert resp.status_code == 204
+
+            # 重复 sync 不重复入队
+            again = sync_device_inbox(tmp, device_id, logger=silent_logger)
+            if not (again["imported"] == 0 and again["already_imported"] == 2 and again["skipped"] == 3):
+                raise AssertionError(f"OSS 重复 sync 未去重：{again}")
+            conn = sqlite3.connect(str(tmp_path / "love.sqlite3"))
+            count_after_repeat = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            conn.close()
+            if count_after_repeat != len(rows):
+                raise AssertionError("OSS 重复 sync 导致消息重复入队")
+
+            # 新 key 会再次入队
+            MockOssHandler.objects[prefix + "1797940000005-note3.json"] = {
+                "data": json.dumps(
+                    {
+                        "id": "note3",
+                        "device": device_id,
+                        "title": "OSS 新笔记",
+                        "from_label": "自己",
+                        "text": "新 key 的短笔记",
+                        "kind": "note",
+                        "created": 1797940000005,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+                "last_modified": "2026-12-20T10:03:00.000Z",
+            }
+            new_sync = sync_device_inbox(tmp, device_id, logger=silent_logger)
+            if new_sync["imported"] != 1 or new_sync["already_imported"] != 2:
+                raise AssertionError(f"OSS 新 key 再次入队异常：{new_sync}")
+
+            # 手动 CLI：--dry-run 与真实同步
+            MockOssHandler.objects[prefix + "1797940000006-cli.json"] = {
+                "data": json.dumps(
+                    {
+                        "id": "note4",
+                        "device": device_id,
+                        "title": "OSS CLI 笔记",
+                        "from_label": "自己",
+                        "text": "命令行同步的短笔记",
+                        "kind": "note",
+                        "created": 1797940000006,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+                "last_modified": "2026-12-20T10:04:00.000Z",
+            }
+            cli_env = _seed_subprocess_env()
+            cli_base = [
+                sys.executable,
+                str(SERVER_DIR / "oss_inbox.py"),
+                "--device",
+                device_id,
+                "--data-dir",
+                tmp,
+            ]
+            dry_run_cli = subprocess.run(
+                cli_base + ["--dry-run"],
+                capture_output=True,
+                text=True,
+                env=cli_env,
+                timeout=60,
+            )
+            if dry_run_cli.returncode != 0:
+                raise AssertionError(
+                    f"oss_inbox.py --dry-run 失败：{dry_run_cli.stderr}\n{dry_run_cli.stdout}"
+                )
+            if (
+                "1797940000006-cli.json" not in dry_run_cli.stdout
+                or "待入队" not in dry_run_cli.stdout
+            ):
+                raise AssertionError(f"oss_inbox.py --dry-run 输出异常：{dry_run_cli.stdout}")
+            real_cli = subprocess.run(
+                cli_base, capture_output=True, text=True, env=cli_env, timeout=60
+            )
+            if real_cli.returncode != 0:
+                raise AssertionError(
+                    f"oss_inbox.py 同步失败：{real_cli.stderr}\n{real_cli.stdout}"
+                )
+            if "新入队 1 条" not in real_cli.stdout:
+                raise AssertionError(f"oss_inbox.py 输出异常：{real_cli.stdout}")
+
+            # 收尾：ack 掉新笔记，验证同步失败不阻塞 /next
+            conn = sqlite3.connect(str(tmp_path / "love.sqlite3"))
+            conn.row_factory = sqlite3.Row
+            pending = conn.execute(
+                "SELECT id FROM messages WHERE device_id = ? AND status = 'pending' "
+                "ORDER BY created_at, rowid",
+                (device_id,),
+            ).fetchall()
+            conn.close()
+            for row in pending:
+                resp = client.get(f"/api/v1/devices/{device_id}/next", headers=auth)
+                assert resp.status_code == 200
+                assert resp.get_json()["message_id"] == row["id"]
+                ack = client.post(
+                    f"/api/v1/devices/{device_id}/messages/{row['id']}/ack",
+                    headers=auth,
+                    json={"shown_seconds": 30},
+                )
+                assert ack.status_code == 200
+            resp = client.get(f"/api/v1/devices/{device_id}/next", headers=auth)
+            assert resp.status_code == 204
+
+            resp = client.post(
+                f"/api/v1/invites/{invite}/messages",
+                json={"text": "普通留言不受 OSS 故障影响"},
+            )
+            assert resp.status_code == 201
+            normal_id = resp.get_json()["message_id"]
+            os.environ["LOVE_OSS_ENDPOINT"] = "http://127.0.0.1:1"
+            os.environ["LOVE_OSS_TIMEOUT"] = "1"
+            resp = client.get(f"/api/v1/devices/{device_id}/next", headers=auth)
+            assert resp.status_code == 200, resp.get_data(as_text=True)
+            assert resp.get_json()["message_id"] == normal_id
+            assert resp.get_json()["text"] == "普通留言不受 OSS 故障影响"
+            ack = client.post(
+                f"/api/v1/devices/{device_id}/messages/{normal_id}/ack",
+                headers=auth,
+                json={"shown_seconds": 30},
+            )
+            assert ack.status_code == 200
+            resp = client.get(f"/api/v1/devices/{device_id}/next", headers=auth)
+            assert resp.status_code == 204
+            os.environ["LOVE_OSS_ENDPOINT"] = f"http://127.0.0.1:{port}"
+            if old_timeout is None:
+                os.environ.pop("LOVE_OSS_TIMEOUT", None)
+            else:
+                os.environ["LOVE_OSS_TIMEOUT"] = old_timeout
+
+            # 可选：upload_letters_to_oss.py 上传 11 封 JSON 到 OSS inbox 格式
+            upload_json = tmp_path / "upload_letters.json"
+            upload_letters = [
+                {
+                    "order": 1,
+                    "title": "给女儿的信 · 上传测试一",
+                    "from_label": "爸爸",
+                    "text": "子童，你好！这是通过上传脚本放入 OSS 的第一封信。",
+                },
+                {
+                    "order": 2,
+                    "title": "给女儿的信 · 上传测试二",
+                    "from_label": "爸爸",
+                    "text": "子童，周末快乐！这是通过上传脚本放入 OSS 的第二封信。",
+                },
+            ]
+            upload_json.write_text(
+                json.dumps(upload_letters, ensure_ascii=False), encoding="utf-8"
+            )
+            upload_env = _seed_subprocess_env()
+            upload_device = "860000000000888"
+            upload_resp = subprocess.run(
+                [
+                    sys.executable,
+                    str(SERVER_DIR / "upload_letters_to_oss.py"),
+                    "--device",
+                    upload_device,
+                    "--json",
+                    str(upload_json),
+                    "--prefix",
+                    "flash",
+                ],
+                capture_output=True,
+                text=True,
+                env=upload_env,
+                timeout=60,
+            )
+            if upload_resp.returncode != 0:
+                raise AssertionError(
+                    f"upload_letters_to_oss.py 失败：{upload_resp.stderr}\n{upload_resp.stdout}"
+                )
+            if test_ak in upload_resp.stdout or test_sk in upload_resp.stdout:
+                raise AssertionError("upload_letters_to_oss.py 打印了密钥")
+            upload_keys = sorted(
+                key
+                for key in MockOssHandler.objects
+                if key.startswith(f"flash/love/devices/{upload_device}/inbox/")
+            )
+            if len(upload_keys) != 2:
+                raise AssertionError(f"上传到 OSS 的对象数量异常：{upload_keys}")
+            payloads = [
+                json.loads(MockOssHandler.objects[key]["data"].decode("utf-8"))
+                for key in upload_keys
+            ]
+            if [item["title"] for item in payloads] != [
+                item["title"] for item in upload_letters
+            ]:
+                raise AssertionError("上传脚本生成的信件顺序/标题异常")
+            for payload, expected in zip(payloads, upload_letters):
+                if not (
+                    payload["device"] == upload_device
+                    and payload["kind"] == "daughter"
+                    and payload["from_label"] == "爸爸"
+                    and payload["text"]
+                    and isinstance(payload["id"], str)
+                    and isinstance(payload["created"], int)
+                ):
+                    raise AssertionError(f"上传 inbox JSON 字段异常：{payload}")
+            if not any(
+                req["method"] == "PUT" and req["auth_ok"]
+                for req in MockOssHandler.requests
+            ):
+                raise AssertionError("上传脚本 PUT V1 签名校验未通过")
+
+            notes.append(
+                "OSS inbox：V1 签名 List/Get/Put、dry-run、/next 自动同步并分页入队、"
+                "重复 sync 去重、新 key 再入队、坏 JSON 跳过、同步失败不阻塞 /next、"
+                "oss_inbox.py CLI 与 upload_letters_to_oss.py 全部通过"
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            app.logger.disabled = old_logger_disabled
+            if old_endpoint is None:
+                os.environ.pop("LOVE_OSS_ENDPOINT", None)
+            else:
+                os.environ["LOVE_OSS_ENDPOINT"] = old_endpoint
+            if old_timeout is None:
+                os.environ.pop("LOVE_OSS_TIMEOUT", None)
+            else:
+                os.environ["LOVE_OSS_TIMEOUT"] = old_timeout
+    return notes
+
+
 def _resolve_shell_base(arg_value: str | None) -> Path | None:
     if arg_value:
         return Path(arg_value).expanduser()
@@ -1112,10 +1710,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"自检失败：指定的外壳底图不存在：{shell_base}", file=sys.stderr)
         return 1
     try:
-        render_notes = check_render(args.write_samples, shell_base)
-        api_notes = check_api()
-        long_notes = check_long_and_loop()
-    except (AssertionError, RenderError, FontError, OSError, sqlite3.Error) as exc:
+        with _isolated_oss_env():
+            render_notes = check_render(args.write_samples, shell_base)
+            api_notes = check_api()
+            long_notes = check_long_and_loop()
+            oss_notes = check_oss_inbox()
+    except (
+        AssertionError,
+        RenderError,
+        FontError,
+        OssError,
+        OSError,
+        sqlite3.Error,
+    ) as exc:
         print(f"自检失败：{exc}", file=sys.stderr)
         return 1
     print("渲染自检通过：")
@@ -1125,6 +1732,8 @@ def main(argv: list[str] | None = None) -> int:
     for line in api_notes:
         print(f"  - {line}")
     for line in long_notes:
+        print(f"  - {line}")
+    for line in oss_notes:
         print(f"  - {line}")
     print(
         f"全部通过：帧大小 {FRAME_BYTES} 字节；缓冲区 {BUFFER_WIDTH}×{BUFFER_HEIGHT}；"

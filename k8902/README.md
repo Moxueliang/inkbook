@@ -70,6 +70,8 @@ k8902/
 │   ├── render.py                 # 来信 → 6 色 4-bit 点阵 (.bin) + PNG 预览
 │   ├── app.py                    # Flask + SQLite 本地 MVP 服务（发信、取信、下载、ack）
 │   ├── seed_letters.py           # 导入本机私有「给女儿的信」JSON，分页入队（loop=1，可重复运行）
+│   ├── oss_inbox.py              # 从 OSS 收件箱读取 Flash 笔记（V1 签名，纯标准库）
+│   ├── upload_letters_to_oss.py  # 可选：把 daughter_letters.json 上传到 OSS 收件箱
 │   ├── selftest.py               # 渲染自检 + API 全链路自检；可生成样例
 │   ├── templates/send.html       # /send/<invite_token> 投递页
 │   ├── requirements.txt          # Flask>=3.0、Pillow>=10.0
@@ -226,6 +228,69 @@ python3 app.py --create-device 861234567890123 --name 我的工牌 --label 宝�
   可重复运行且幂等：同一设备已有 `daughter`/`loop=1` 消息时会先清掉旧的（含点阵文件）再重新入队，不会翻倍；
   `--data-dir` 可指向临时目录用于测试。
 
+### 从 OSS 读取来信（与 Flash 的 OSS 收件箱对接）
+
+Flash 会把用户选择推送的笔记上传到 OSS，服务端按同样的路径约定读取并自动分页入队（`loop=0`）：
+
+```text
+key = <LOVE_OSS_PREFIX>/love/devices/<device_id>/inbox/<timestamp>-<id>.json
+例如 flash/love/devices/860000000000001/inbox/1797940000000-note123.json
+```
+
+Inbox JSON 示例：
+
+```json
+{
+  "id": "note123",
+  "device": "860000000000001",
+  "title": "给子童的信 · 冬天、杂志和周末",
+  "from_label": "爸爸",
+  "text": "子童，周末快乐！……（纯文本正文，可含空行分段，超过 60 字自动分页）",
+  "kind": "note",
+  "created": 1797940000000
+}
+```
+
+- **配置（环境变量，密钥不要提交/打印）**：
+  `LOVE_OSS_ACCESS_KEY_ID`、`LOVE_OSS_ACCESS_KEY_SECRET`、`LOVE_OSS_BUCKET`、`LOVE_OSS_ENDPOINT`、
+  `LOVE_OSS_PREFIX`（默认 `flash`）；也兼容 Flash 的 `FLASH_OSS_AK`、`FLASH_OSS_SK`、`FLASH_OSS_BUCKET`、
+  `FLASH_OSS_ENDPOINT`、`FLASH_OSS_PREFIX` 作为 fallback。
+  可选的 `LOVE_OSS_ENV_FILE` 指定 `.env` 文件路径；未指定时会依次尝试当前目录 `.env`、
+  `k8902/server/.env`、`k8902/.env`、仓库根 `.env` 与 `~/.config/flash/oss.env`。
+  `LOVE_OSS_TIMEOUT` 控制请求超时（默认 10 秒）；`LOVE_OSS_SYNC_ON_NEXT=0` 可关闭 `/next` 自动同步。
+  `endpoint` 可写成 `oss-cn-beijing.aliyuncs.com` 或带 `https://` 的地址；本地测试/自建代理也可用
+  `http://127.0.0.1:PORT`（自动按路径风格访问）。
+- **自动同步**：`GET /api/v1/devices/<device_id>/next` 通过鉴权后、取消息前，若 OSS 配置齐全会先同步该设备的
+  inbox；ListObjects 按 `LastModified`/`Key` 排序，已导入的 oss key 记在数据库 `oss_imports` 表避免重复，
+  新对象经 JSON 字段校验后按长信分页逻辑入队（`kind` 取 JSON 的 `kind`，默认 `note`；`from_label` 取 JSON
+  的 `from_label`；`loop=0`）。单个坏对象（JSON 解析失败、缺 `text`、`device` 不匹配等）只会记日志并跳过，
+  不影响其他对象；OSS 同步失败也不会阻塞 `/next`，仍会返回已有 pending 消息或 `204`。
+  即使 JSON 内容更新，只要使用了新的 key 名就会再次入队；重复 key 不会重复入队。未配置 OSS 时保持原行为。
+- **手动同步 CLI**：
+
+  ```bash
+  cd k8902/server
+  python3 oss_inbox.py --device <真机IMEI> [--data-dir <数据目录>] [--dry-run]
+  ```
+
+  `--dry-run` 只列出并校验待入队对象、不写库；也可用 `--env-file`、`--prefix`、`--ak/--sk/--bucket/--endpoint`
+  临时覆盖配置。脚本不会打印 AK/SK。
+- **把 11 封女儿信也放进 OSS（可选）**：
+
+  ```bash
+  cd k8902/server
+  python3 upload_letters_to_oss.py --device <真机IMEI> \
+    --json data/daughter_letters.json --prefix flash [--dry-run]
+  ```
+
+  会按 inbox JSON 格式（`kind="daughter"`）上传到
+  `<prefix>/love/devices/<device_id>/inbox/`，不打印密钥、不提交信件内容；注意每次实际上传会生成新的
+  inbox key，重复上传会被同步端视为新对象；OSS 同步统一按 `loop=0` 入队（需要反复浏览的循环队列仍用
+  `seed_letters.py` 导入）。
+- **安全建议**：给服务端使用的 OSS AccessKey 请只授予该 bucket 下
+  `flash/love/devices/<device_id>/inbox/` 的只读权限（上传脚本才需要写权限，可用单独的 Key）；
+  `.env`、密钥与 `data/` 已在 `.gitignore` 中，**绝不要提交进 git**。
+
 ### curl 发信 / 取信示例
 
 ```bash
@@ -361,6 +426,9 @@ python3 selftest.py --write-samples
 黄色索引为 0，朱红/墨绿/淡青只出现在印章/竹叶/水纹区域，远山点阵疏密在 3%–35% 之间；
 `selftest.py` 还覆盖长文本 POST 自动分页、每页 172800 字节与合法索引、逐页 `/next`→ack→`204`（loop=0）、
 `seed_letters.py` 导入后 loop=1 读完自动回到第一页（幂等重跑不翻倍）以及旧库自动补列迁移；
+OSS inbox 使用本地 mock OSS HTTP 服务验证了 V1 签名 List/Get/Put、`/next` 自动同步并分页入队、
+重复 sync 去重、新 key 再入队、坏 JSON 跳过、同步失败不阻塞 `/next`，以及 `oss_inbox.py` CLI 与
+`upload_letters_to_oss.py`；
 `selftest.py` 的 API 全链路仍通过，
 真实启动 Flask 后用 curl 跑通发信（JSON/表单）→ `next` → 下载 172800 字节 → `ack` → `204`；
 Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境跑通「取信→下载→drawIndex4(172800)→ack→空闲」控制流。

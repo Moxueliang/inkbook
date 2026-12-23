@@ -161,6 +161,16 @@ def init_db(data_dir: Path) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_messages_device_status
                 ON messages(device_id, status, created_at);
+            CREATE TABLE IF NOT EXISTS oss_imports (
+                oss_key TEXT PRIMARY KEY,
+                device_id TEXT NOT NULL,
+                source_id TEXT NOT NULL DEFAULT '',
+                message_ids TEXT NOT NULL DEFAULT '[]',
+                page_count INTEGER NOT NULL DEFAULT 0,
+                imported_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_oss_imports_device
+                ON oss_imports(device_id);
             """
         )
         # 兼容旧库：按 PRAGMA table_info 检查缺失列后逐列 ALTER TABLE。
@@ -651,6 +661,30 @@ def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
         device, error = authenticate_device(device_id)
         if error is not None:
             return error
+        if os.environ.get("LOVE_OSS_SYNC_ON_NEXT", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        ):
+            try:
+                from oss_inbox import sync_device_inbox_if_configured
+
+                oss_summary = sync_device_inbox_if_configured(
+                    Path(current_app.config["DATA_DIR"]),
+                    device["id"],
+                    logger=current_app.logger,
+                )
+                if oss_summary and oss_summary.get("imported"):
+                    current_app.logger.info(
+                        "OSS inbox 已导入 %s 条 / %s 页",
+                        oss_summary.get("imported"),
+                        oss_summary.get("pages"),
+                    )
+            except Exception as exc:
+                current_app.logger.warning(
+                    "OSS inbox 同步失败（不影响 /next）：%s", exc
+                )
         db = get_db()
         next_sql = """
             SELECT id, from_label, text, created_at, kind, title,
