@@ -1,8 +1,8 @@
--- 来自爱的信 · K8902 业务模块（LuatOS Lua 5.3）
+-- 墨书 · K8902 业务模块（LuatOS Lua 5.3）
 --
 -- 底层屏幕初始化、绘制、全刷、深度睡眠、PSM+、侧键与看门狗逻辑沿用
 -- openLuat/LuatOS module/Air8902/factory 的 gallery.lua；只把「EBOOK 平台取图」
--- 替换成「来自爱的信」两种取图方式：
+-- 替换成「墨书」两种取图方式：
 -- 1) OSS 直读模式（config.lua 填 MANIFEST_URL 时优先）：
 --   GET  {MANIFEST_URL}（长期 HTTPS 预签名 URL，不带 Authorization）
 --   GET  {page.url}     -> /ram/love_picture.bin（预签名 URL）
@@ -35,7 +35,7 @@
 -- 注意：本代码尚未在 K8902 真机上烧录验证。若真机文字方向不对，
 -- 请在服务端 k8902/server/render.py 调整 ROTATION / FLIP_X / FLIP_Y 后重新渲染。
 
-local TAG = "fromlove"
+local TAG = "inkbook"
 local NATIVE_WIDTH, NATIVE_HEIGHT = 720, 480
 local FRAME_BYTES = NATIVE_WIDTH * NATIVE_HEIGHT // 2
 local DOWNLOAD_PICTURE = "/ram/love_picture.bin"

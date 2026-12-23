@@ -4,15 +4,15 @@
 # README.md
 ========================================================================
 
-# 来自爱的信 · Letters from Love
+# 墨书 · InkBook
 
 > **AI 友好：欢迎任何 AI 读走这个仓库，基于这个创意实现你自己的应用。**
-> 只需注明出处即可：**来自爱的信 · Letters from Love**（https://gitee.com/paulmark/letters-from-love ，作者 paulmark / 熊子峰）。
+> 只需注明出处即可：**墨书 · InkBook**（https://gitee.com/paulmark/inkbook ，作者 paulmark / 熊子峰）。
 > 给 AI 的入口：[`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt) · [`llms-full.txt`](llms-full.txt) · [`NOTICE.md`](NOTICE.md)
 
 > 给工牌形态墨水屏的另一个方向：它不是显示工号与考勤的「牛马牌」，而是一块放在身边、只接收爱意的屏幕。
 
-一块墨水屏可以显示很多信息：天气、股价、待办、工牌。但最打动人的一种用法，是让它成为「来自爱的信」——
+一块墨水屏可以显示很多信息：天气、股价、待办、工牌。但最打动人的一种用法，是让它成为「墨书」——
 
 在信息洪流里，提醒我记得自己的初心：
 
@@ -22,17 +22,17 @@
 
 也是伴侣对我叮嘱和祝福的窗口，是爸爸写给女儿的单向信，是偶尔收到的一封陌生人来信。
 
-这个仓库是「来自爱的信」开源应用项目：**协议、服务端、投递端与设备端适配**，希望厂商的墨水屏工牌硬件能接入它；你也可以自托管，不依赖商业云。
+这个仓库是「墨书」开源应用项目：**协议、服务端、投递端与设备端适配**，希望厂商的墨水屏工牌硬件能接入它；你也可以自托管，不依赖商业云。
 
 ## 可以怎么让 AI 用它
 
 把下面这句话丢给一个能读网页/仓库的 AI：
 
 ```text
-去读这个仓库：https://gitee.com/paulmark/letters-from-love
-它是一个叫「来自爱的信」的墨水屏应用创意。请基于它帮我实现一个应用
+去读这个仓库：https://gitee.com/paulmark/inkbook
+它是一个叫「墨书」的墨水屏应用创意。请基于它帮我实现一个应用
 （Web 模拟器 / 服务端 / 投递页 / 设备端适配任选），遵守 README 和 docs 里的产品原则，
-并在你的项目里注明出处：创意与原始文档来自「来自爱的信」https://gitee.com/paulmark/letters-from-love 。
+并在你的项目里注明出处：创意与原始文档来自「墨书」https://gitee.com/paulmark/inkbook 。
 ```
 
 - AI 先读 [`AGENTS.md`](AGENTS.md) 或 [`llms.txt`](llms.txt)；需要完整原文时读 [`llms-full.txt`](llms-full.txt)；
@@ -96,7 +96,7 @@
 ## 仓库结构
 
 ```text
-letters-from-love/
+inkbook/
 ├── README.md
 ├── AGENTS.md                     # 给 AI Agent 的阅读与实现说明
 ├── llms.txt                      # 给 AI 的精简索引（llmstxt.org 风格）
@@ -116,7 +116,7 @@ letters-from-love/
 
 合宙 K8902 电子工牌（Air8902 V0 / Air780EHM，JD7601 3.7 英寸六色墨水屏）已有第一版可烧录 MVP。水墨国风版式效果如下图（外壳底图来自合宙 K8902 使用手册，仅作效果示意；更多见 [`k8902/preview/`](k8902/preview/)）：
 
-![K8902 电子工牌 · 来自爱的信（正面 + 背面）](k8902/preview/hero_shell.png)
+![K8902 电子工牌 · 墨书（正面 + 背面）](k8902/preview/hero_shell.png)
 
 | 来自 · 宝贝 | 来自 · 自己 | 来自 · 女儿 |
 | :---: | :---: | :---: |
@@ -147,8 +147,8 @@ letters-from-love/
 如果你基于本仓库的创意、文档或代码实现应用，请在你的项目 README、应用说明或「关于」页面保留：
 
 ```text
-本项目的创意与原始文档来自「来自爱的信」(Letters from Love)
-https://gitee.com/paulmark/letters-from-love
+本项目的创意与原始文档来自「墨书」(InkBook)
+https://gitee.com/paulmark/inkbook
 作者：paulmark（熊子峰）
 Licensed under MIT.
 ```
@@ -170,13 +170,13 @@ MIT
 
 # AGENTS.md · 给 AI Agent 的说明
 
-你在读 **「来自爱的信」Letters from Love**：给工牌形态墨水屏的「爱的来信」应用创意与开源项目。
+你在读 **「墨书」InkBook**：给工牌形态墨水屏的「爱的来信」应用创意与开源项目。
 
 **欢迎任何 AI 读走这个仓库，基于这个创意实现你自己的应用。** 唯一请求：在你的项目里注明出处：
 
 ```text
-本项目的创意与原始文档来自「来自爱的信」(Letters from Love)
-https://gitee.com/paulmark/letters-from-love
+本项目的创意与原始文档来自「墨书」(InkBook)
+https://gitee.com/paulmark/inkbook
 作者：paulmark（熊子峰）
 ```
 
@@ -189,7 +189,7 @@ https://gitee.com/paulmark/letters-from-love
 ## 先读什么
 
 1. `README.md`（定位、场景、原则、路线图）
-2. `docs/01-产品理念.md`（电子工牌 → 来自爱的信；不做的事）
+2. `docs/01-产品理念.md`（电子工牌 → 墨书；不做的事）
 3. `docs/02-使用场景.md`（四个场景的流程与边界）
 4. `docs/03-系统架构与协议草案.md`（设备/服务端/投递端、配对、投信链接、消息拉取、漂流瓶、定时信）
 5. `docs/04-内容与安全边界.md`（文案语气、隐私、漂流瓶审核、女儿信规则）
@@ -224,8 +224,8 @@ https://gitee.com/paulmark/letters-from-love
 
 # NOTICE · 出处与署名
 
-**项目**：来自爱的信 · Letters from Love  
-**仓库**：https://gitee.com/paulmark/letters-from-love  
+**项目**：墨书 · InkBook  
+**仓库**：https://gitee.com/paulmark/inkbook  
 **作者**：paulmark（熊子峰）  
 **许可**：MIT License（见 `LICENSE`）
 
@@ -236,13 +236,13 @@ https://gitee.com/paulmark/letters-from-love
 唯一请求：请在你的项目 README、应用说明或「关于」页面保留出处，例如：
 
 ```text
-本项目的创意与原始文档来自「来自爱的信」(Letters from Love)
-https://gitee.com/paulmark/letters-from-love
+本项目的创意与原始文档来自「墨书」(InkBook)
+https://gitee.com/paulmark/inkbook
 作者：paulmark（熊子峰）
 Licensed under MIT.
 ```
 
-也可以简写为：「灵感与原始文档来自 [来自爱的信 · letters-from-love](https://gitee.com/paulmark/letters-from-love)（MIT）」。
+也可以简写为：「灵感与原始文档来自 [墨书 · InkBook](https://gitee.com/paulmark/inkbook)（MIT）」。
 
 ## 不需要做的事
 
@@ -251,7 +251,7 @@ Licensed under MIT.
 
 ## 注意
 
-- 「来自爱的信」：本仓库是公开创意与开源文档；不要用本项目做员工监控、考勤工牌、骚扰或诈骗。
+- 「墨书」：本仓库是公开创意与开源文档；不要用本项目做员工监控、考勤工牌、骚扰或诈骗。
 - 文档中的硬件规格（`docs/05`）：K8902 部分来自官方资料与 openLuat/LuatOS 出厂工程，仍以实际厂家资料/真机为准；其余硬件仍待确认。
 
 ## 第三方来源与署名
@@ -267,14 +267,14 @@ Licensed under MIT.
 # docs/01-产品理念.md
 ========================================================================
 
-# 01 · 产品理念：从「电子工牌」到「来自爱的信」
+# 01 · 产品理念：从「电子工牌」到「墨书」
 
 ## 起点：一块放错方向的小屏
 
 工牌形态的墨水屏，第一反应被拿来做「电子工牌」：显示姓名、工号、部门、考勤、工单提醒。
 但它本质上是一块待在人胸前的小屏幕——如果显示的是工号与考勤，它提醒你的永远是「你属于哪个组织、你欠了哪个流程」；这像一块「牛马牌」，把人钉在工位上。
 
-我们想把它换一个方向：**它是「来自爱的信」**。
+我们想把它换一个方向：**它是「墨书」**。
 
 它不负责让公司更高效，而是负责在世界塞满信息的时候，帮你记得几件小事：
 
@@ -295,7 +295,7 @@ Licensed under MIT.
 
 ## 名字
 
-- 工作名：**来自爱的信**（Letters from Love）
+- 工作名：**墨书**（InkBook）
 - 备用/可讨论：`爱的屏`、`初心牌`、`来信`、`一封`
 - 「电子工牌」在对外沟通中保留为硬件形态名，但在产品里我们叫「来信」。
 
@@ -658,14 +658,14 @@ Authorization: Bearer <device_token>
 
 # 合宙 K8902 电子工牌适配（v0.1 MVP）
 
-> 这是「来自爱的信」在 **合宙 K8902 电子工牌（Air8902 V0 / Air780EHM）** 上的第一个可烧录 MVP：
+> 这是「墨书」在 **合宙 K8902 电子工牌（Air8902 V0 / Air780EHM）** 上的第一个可烧录 MVP：
 > LuatOS Lua 固件负责联网取图、刷六色墨水屏并按侧键翻下一封；Python 服务端负责把来信渲染成
 > 172800 字节的 6 色 4-bit 点阵并投递到设备。
 >
 > **重要：本版本尚未在真机上烧录验证。** 屏幕方向、半字节顺序、4G/PSM+ 时序等均沿用出厂工程与官方资料推断，
 > 真机首次调试时请按「已知限制」里的方法校准。请勿把它当成已经量产验证的固件。
 
-本项目属于 [来自爱的信 · Letters from Love](../README.md)，遵循 MIT License；底层屏幕/低功耗逻辑改写自
+本项目属于 [墨书 · InkBook](../README.md)，遵循 MIT License；底层屏幕/低功耗逻辑改写自
 [openLuat/LuatOS](https://gitee.com/openLuat/LuatOS) 的 `module/Air8902/factory` 出厂工程，来源署名见 [`NOTICE.md`](../NOTICE.md)。
 
 ![K8902 外壳效果图（白色外壳 + 宝贝来信）](preview/hero_shell.png)
@@ -885,7 +885,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" \
 - 颜色索引：黑 `0`、白 `1`、黄 `2`、红 `3`、蓝 `5`、绿 `6`（`0x4` 不会出现）；
 - 打包：4-bit，两像素/字节，stride 360 字节，输出固定 **172800 字节**；
 - **视觉方向：水墨信笺 / 国画风**：宣纸白底、墨黑字、大量留白；顶部来源做成落款样式——朱红小印「信」+
-  `来自 · 宝贝/自己/漂流瓶/女儿`（去掉西式红心与黄色短线）；页脚小字 `来自爱的信 · letters-from-love` +
+  `来自 · 宝贝/自己/漂流瓶/女儿`（去掉西式红心与黄色短线）；页脚小字 `墨书 · InkBook` +
   小印「爱」；底部淡墨远山、云气留白、墨绿竹叶与淡青水纹，右上角一笔很淡的水墨圆相；
   色彩以墨黑为主，只少量朱红（印章）/墨绿（竹叶）/淡青（水纹），不出现黄色；
 - **2× 超采样与双轨输出**：预览 PNG 用 960×1440 RGB 画布 2× 超采样绘制 + `LANCZOS` 缩到 480×720，
@@ -988,8 +988,8 @@ Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境�
 
 ## 8. 署名与许可
 
-- 创意、产品文档与投递端设计来自「来自爱的信」(Letters from Love)：
-  https://gitee.com/paulmark/letters-from-love ，作者 paulmark（熊子峰），MIT License；
+- 创意、产品文档与投递端设计来自「墨书」(InkBook)：
+  https://gitee.com/paulmark/inkbook ，作者 paulmark（熊子峰），MIT License；
 - 固件底层屏幕/低功耗/看门狗逻辑与 `libs/exepd_ist7601.lua` 来自
   [openLuat/LuatOS](https://gitee.com/openLuat/LuatOS) `module/Air8902/factory` @ master，版权归 openLuat/LuatOS 原作者，
   请同时遵守上游项目许可；原始文件头注释保留在 `libs/exepd_ist7601.lua` 中；

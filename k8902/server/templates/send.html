@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-  <title>写一封来自爱的信</title>
+  <title>写一封墨书来信</title>
   <style>
     :root {
       --paper: #fbf5ec;
@@ -206,7 +206,7 @@
       <svg class="heart" viewBox="0 0 32 30" aria-hidden="true">
         <path fill="#c9584f" d="M16 29S1.5 19.6 1.5 9.8C1.5 4.9 5.2 1.2 10 1.2c2.7 0 5 1.3 6 3.3 1-2 3.3-3.3 6-3.3 4.8 0 8.5 3.7 8.5 8.6C30.5 19.6 16 29 16 29z"/>
       </svg>
-      <h1>写一封来自爱的信</h1>
+      <h1>写一封墨书来信</h1>
       {% if valid %}
       <p class="subtitle">写一页大字信笺，它会出现在「{{ device_name }}」的电子工牌上。</p>
       <form id="love-form" action="/api/v1/invites/{{ invite_token }}/messages" method="post" novalidate>
@@ -244,7 +244,7 @@
       </div>
       {% endif %}
     </section>
-    <footer>来自爱的信 · letters-from-love</footer>
+    <footer>墨书 · InkBook</footer>
   </main>
 
   {% if valid %}

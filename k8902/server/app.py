@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""「来自爱的信」K8902 本地 MVP 服务端（Flask + SQLite）。
+"""「墨书」K8902 本地 MVP 服务端（Flask + SQLite）。
 
 这是 docs/03 协议草案的一个最小可跑子集，只用于本地/自托管演示：
 - 设备用 IMEI（device_id）+ Bearer token 拉取下一封待显示的信；
@@ -82,7 +82,7 @@ LANDING_HTML = """<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>来自爱的信 · K8902 本地服务</title>
+  <title>墨书 · K8902 本地服务</title>
   <style>
     body { margin: 0; min-height: 100vh; display: grid; place-items: center;
       background: #fbf5ec; color: #3c332d;
@@ -95,7 +95,7 @@ LANDING_HTML = """<!doctype html>
 </head>
 <body>
   <main>
-    <h1>来自爱的信 · K8902 本地服务</h1>
+    <h1>墨书 · K8902 本地服务</h1>
     <p>服务正在运行。请用启动日志或 <code>python3 app.py --list</code> 里的投信链接
        <code>/send/&lt;invite_token&gt;</code> 打开投递页。</p>
     <p>设备端接口位于 <code>/api/v1/devices/&lt;device_id&gt;/next</code>；
@@ -999,7 +999,7 @@ def create_app(
 
 def print_seed_info(info: dict | None, data_dir: Path, base_url: str) -> None:
     print("=" * 64)
-    print("来自爱的信 · K8902 本地 MVP 服务")
+    print("墨书 · K8902 本地 MVP 服务")
     print(f"  数据目录: {data_dir}")
     if info:
         print("  已自动创建示例设备与投信链接（仅本地演示，请勿用于生产）：")
@@ -1015,7 +1015,7 @@ def print_seed_info(info: dict | None, data_dir: Path, base_url: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="来自爱的信 · K8902 本地 MVP 服务端")
+    parser = argparse.ArgumentParser(description="墨书 · K8902 本地 MVP 服务端")
     parser.add_argument("--host", default=os.environ.get("LOVE_HOST", "127.0.0.1"))
     parser.add_argument(
         "--port",

@@ -1,15 +1,16 @@
-# 合宙 K8902 电子工牌适配（v0.2.5 MVP：大字信笺 + 默认 A02 Fast v3 快刷 + 最近 10 封新信环形队列 + 本地管理 API）
+# 合宙 K8902 电子工牌适配（v0.2.6 MVP：大字信笺 + 默认 A02 Fast v3 快刷 + 最近 10 封新信环形队列 + 本地管理 API）
 
-> 这是「来自爱的信」在 **合宙 K8902 电子工牌（Air8902 V0 / Air780EHM）** 上的第一个可烧录 MVP：
+> 这是「墨书」在 **合宙 K8902 电子工牌（Air8902 V0 / Air780EHM）** 上的第一个可烧录 MVP：
 > LuatOS Lua 固件负责联网取图、刷六色墨水屏、侧键循环最近 10 封新信、插电/醒着时每 5 分钟自动查新信；Python 服务端负责把来信渲染成
 > 172800 字节的 6 色 4-bit 点阵并投递到设备；v0.2.5 在本地服务端新增只绑定 `127.0.0.1` 的管理 API
-> （默认 `127.0.0.1:5002`），供 Flash Web 服务端代理查看/编辑/删除最近 10 封新信环形队列。
+> （默认 `127.0.0.1:5002`），供 Flash Web 服务端代理查看/编辑/删除最近 10 封新信环形队列；
+> v0.2.6 品牌更名为「墨书 · InkBook」，仅更新用户可见文案、页脚、默认图/样张与文档，接口与固件行为不变。
 >
 > **重要：本版本已在真机验证 A02 Fast v3 快刷（`.luac` 加载成功、约 6.8 秒，主人已确认观感正常）并默认开启；
 > 屏幕方向/半字节顺序、4G/PSM+ 时序、插电自动轮询日志等其余流程仍主要在模拟环境验证，真机继续调试时请按「已知限制」校准。**
 > 请勿把它当成已经量产验证的完整固件。
 
-本项目属于 [来自爱的信 · Letters from Love](../README.md)，遵循 MIT License；底层屏幕/低功耗逻辑改写自
+本项目属于 [墨书 · InkBook](../README.md)，遵循 MIT License；底层屏幕/低功耗逻辑改写自
 [openLuat/LuatOS](https://gitee.com/openLuat/LuatOS) 的 `module/Air8902/factory` 出厂工程，来源署名见 [`NOTICE.md`](../NOTICE.md)。
 
 ![K8902 外壳效果图（白色外壳 + 宝贝来信）](preview/hero_shell.png)
@@ -305,7 +306,7 @@ python3 app.py --create-device 861234567890123 --name 我的工牌 --label 宝�
   正文基础 **32px**、行高约 1.45 倍、左右边距 28px；一页能放下的短文会自动放大字号（最高 **48px**），
   接近一页容量时使用 **30–34px** 基础大字；任何情况下不会缩到 28–30px 以下。
   远山、竹叶、水纹、圆相等背景装饰已收缩到页面底部边缘并大幅淡化，正文区放大；
-  保留宣纸底、墨黑大字、朱红小印章、页脚 `来自爱的信 · letters-from-love` 与清晰页码 `1/N`。
+  保留宣纸底、墨黑大字、朱红小印章、页脚 `墨书 · InkBook` 与清晰页码 `1/N`。
 - **每页字数上限 `ONE_PAGE_MAX_CHARS = 150`**（同时导出 `LETTER_MAX_CHARS` 别名）：
   - 新的来信投递接口 `POST /api/v1/invites/<invite_token>/messages` 对所有 `kind` 统一校验一页上限：
     `text` 超过 150 字返回 `400`，错误提示「一页最多约 150 字，请精简到 150 字以内再寄出。」，**不截断内容**；
@@ -717,11 +718,11 @@ curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" \
   - 超过一页仍按 32px 大字自动分页（标点避头尾、均衡分页、页码 `1/N`），每页 480×720 设计 /
     720×480 逻辑缓冲 / 172800 字节合法六色 `.bin`；
   - 背景装饰（远山、竹叶、水纹、圆相等）收缩到页面底部边缘并大幅淡化，不占正文区域；
-    保留宣纸底、墨黑大字、顶部/页脚朱红小印、页脚 `来自爱的信 · letters-from-love` 和清晰页码；
+    保留宣纸底、墨黑大字、顶部/页脚朱红小印、页脚 `墨书 · InkBook` 和清晰页码；
   - `render_pages` 支持 1–6000 字（空文本/超长/超长标题返回明确 `RenderError`）；旧的
     `render_message(text, from_label)`（1–60 字单屏）与历史样例保留用于兼容测试；
 - **视觉方向：水墨信笺 / 国画风**：宣纸白底、墨黑字、大量留白；顶部来源做成落款样式——朱红小印「信」+
-  `来自 · 宝贝/自己/漂流瓶/女儿`（去掉西式红心与黄色短线）；页脚小字 `来自爱的信 · letters-from-love` +
+  `来自 · 宝贝/自己/漂流瓶/女儿`（去掉西式红心与黄色短线）；页脚小字 `墨书 · InkBook` +
   小印「爱」；底部淡墨远山、云气留白、墨绿竹叶与淡青水纹，右上角一笔很淡的水墨圆相；
   色彩以墨黑为主，只少量朱红（印章）/墨绿（竹叶）/淡青（水纹），不出现黄色；
 - **2× 超采样与双轨输出**：预览 PNG 用 960×1440 RGB 画布 2× 超采样绘制 + `LANCZOS` 缩到 480×720，
@@ -841,7 +842,7 @@ Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境�
   主人已确认水墨信笺观感正常；若朝向与全刷不同可用
   `FAST_ROTATE_180`/`FAST_SWAP_NIBBLES`/`FAST_REVERSE_BYTES` 校准，观感或耗时不符合预期可改回
   `FAST_REFRESH=false` 走全刷；快刷异常会自动回退全刷。
-- **无 OTA / 电量上报**：v0.2.5 不接 `libfota3`、`excloud` 或 EBOOK 平台，也不上报电池电压；升级靠 Luatools 重新烧录脚本。
+- **无 OTA / 电量上报**：v0.2.6 不接 `libfota3`、`excloud` 或 EBOOK 平台，也不上报电池电压；升级靠 Luatools 重新烧录脚本。
   固件保留上游 `libs/exepd_ist7601.lua` 作为参考，并新增 `libs/a02fast_ist7601.lua` 作为默认 A02 Fast v3 快刷（可配置关闭）。
 - **无漂流瓶后台 / 多用户**：服务端是本地 M1/MVP 子集，没有账号体系、漂流瓶先审后发、举报、限流、消息过期与
   生产级鉴权、HTTPS 终止；投递页链接泄露等同于发信权限，请只在可信网络/自托管环境演示。
@@ -856,8 +857,8 @@ Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境�
 
 ## 8. 署名与许可
 
-- 创意、产品文档与投递端设计来自「来自爱的信」(Letters from Love)：
-  https://gitee.com/paulmark/letters-from-love ，作者 paulmark（熊子峰），MIT License；
+- 创意、产品文档与投递端设计来自「墨书」(InkBook)：
+  https://gitee.com/paulmark/inkbook ，作者 paulmark（熊子峰），MIT License；
 - 固件底层屏幕/低功耗/看门狗逻辑、`libs/exepd_ist7601.lua` 与 `libs/a02fast_ist7601.lua`
   （A02 Fast v3 双相快刷时序/波形，改编自 `module/Air8902/Desktop_Dashboard/code/a02fast.lua`）来自
   [openLuat/LuatOS](https://gitee.com/openLuat/LuatOS) `module/Air8902/factory` 与 `Desktop_Dashboard` @ master，

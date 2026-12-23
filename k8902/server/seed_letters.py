@@ -224,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
     info = summary["device"]
     base_url = summary["base_url"].rstrip("/")
     print("=" * 64)
-    print("「来自爱的信」批量信件 · 导入完成（本机私有数据，请勿提交 git）")
+    print("「墨书」批量信件 · 导入完成（本机私有数据，请勿提交 git）")
     print(f"  数据目录:      {summary['data_dir']}")
     if info["created"]:
         print(f"  已创建设备:    {info['device_id']}（{info['device_name']}）")

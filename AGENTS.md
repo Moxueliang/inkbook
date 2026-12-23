@@ -1,16 +1,18 @@
 # AGENTS.md · 给 AI Agent 的说明
 
-你在读 **「来自爱的信」Letters from Love**：给工牌形态墨水屏的「爱的来信」应用创意与开源项目。
+你在读 **「墨书」InkBook**：给工牌形态墨水屏的「爱的来信」应用创意与开源项目。
 
 **欢迎任何 AI 读走这个仓库，基于这个创意实现你自己的应用。** 唯一请求：在你的项目里注明出处：
 
 ```text
-本项目的创意与原始文档来自「来自爱的信」(Letters from Love)
-https://gitee.com/paulmark/letters-from-love
+本项目的创意与原始文档来自「墨书」(InkBook)
+https://gitee.com/paulmark/inkbook
 作者：paulmark（熊子峰）
 ```
 
 代码 MIT；见 `NOTICE.md`。
+
+GitHub 镜像：https://github.com/Moxueliang/inkbook
 
 ## 一句话理解
 
@@ -19,7 +21,7 @@ https://gitee.com/paulmark/letters-from-love
 ## 先读什么
 
 1. `README.md`（定位、场景、原则、路线图）
-2. `docs/01-产品理念.md`（电子工牌 → 来自爱的信；不做的事）
+2. `docs/01-产品理念.md`（电子工牌 → 墨书；不做的事）
 3. `docs/02-使用场景.md`（四个场景的流程与边界）
 4. `docs/03-系统架构与协议草案.md`（设备/服务端/投递端、配对、投信链接、消息拉取、漂流瓶、定时信）
 5. `docs/04-内容与安全边界.md`（文案语气、隐私、漂流瓶审核、女儿信规则）

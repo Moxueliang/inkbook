@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把一条「来自爱的信」渲染成合宙 K8902 电子工牌需要的 6 色 4-bit 索引点阵。
+"""把一条「墨书」渲染成合宙 K8902 电子工牌需要的 6 色 4-bit 索引点阵。
 
 硬件事实（来自 openLuat/LuatOS `module/Air8902/factory` @ master）：
 - 屏幕：JD7601，物理 480×720 竖屏，六色墨水屏，LuatOS Lua 5.3。
@@ -146,6 +146,7 @@ FOOTER_CENTER_Y = 674
 FOOTER_FONT_SIZE = 16
 FOOTER_SEAL_SIZE = 17
 FOOTER_SEAL_CHAR = "爱"
+FOOTER_BRAND_TEXT = "墨书 · InkBook"
 
 BODY_MARGIN_X = 54
 BODY_MAX_WIDTH = DESIGN_WIDTH - 2 * BODY_MARGIN_X  # 372
@@ -214,8 +215,8 @@ PROTECTED_PHRASES = (
     "还没有发",
     "正在路上",
     "有些话",
-    "来自爱的信",
-    "letters-from-love",
+    "墨书",
+    "InkBook",
     "一起",
     "我们",
     "可以",
@@ -1317,7 +1318,7 @@ def _draw_body(draw: ImageDraw.ImageDraw, layout: BodyLayout) -> None:
 
 def _draw_footer(draw: ImageDraw.ImageDraw, char: str = FOOTER_SEAL_CHAR, size: float = FOOTER_SEAL_SIZE) -> None:
     font = get_font(FOOTER_FONT_SIZE, "footer")
-    footer_text = "来自爱的信 · letters-from-love"
+    footer_text = FOOTER_BRAND_TEXT
     text_width = font.getlength(footer_text)
     gap = 7 * SUPERSAMPLE
     seal_size = size * SUPERSAMPLE
@@ -1582,9 +1583,9 @@ def _draw_long_body(draw: ImageDraw.ImageDraw, layout: LongPageLayout) -> None:
 def _draw_long_footer(
     draw: ImageDraw.ImageDraw, page_no: int, page_count: int
 ) -> None:
-    """长信页脚：左侧「来自爱的信 · letters-from-love」+ 小印，右侧清晰页码 1/N。"""
+    """长信页脚：左侧「墨书 · InkBook」+ 小印，右侧清晰页码 1/N。"""
     font = get_font(LONG_FOOTER_TEXT_SIZE, "footer")
-    footer_text = "来自爱的信 · letters-from-love"
+    footer_text = FOOTER_BRAND_TEXT
     center_y = LONG_FOOTER_CENTER_Y * SUPERSAMPLE
     left = LONG_FOOTER_MARGIN_X * SUPERSAMPLE
     text_width = font.getlength(footer_text)
@@ -2133,7 +2134,7 @@ def _run_selftest() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="把一条「来自爱的信」渲染成 K8902 6 色 4-bit 172800 字节 .bin 点阵。"
+        description="把一条「墨书」渲染成 K8902 6 色 4-bit 172800 字节 .bin 点阵。"
     )
     parser.add_argument("--text", help="来信正文（1–60 字）")
     parser.add_argument("--from-label", default="宝贝", help="来源标签，如 宝贝/自己/漂流瓶/女儿")

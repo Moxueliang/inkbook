@@ -1,7 +1,7 @@
 # NOTICE · 出处与署名
 
-**项目**：来自爱的信 · Letters from Love  
-**仓库**：https://gitee.com/paulmark/letters-from-love  
+**项目**：墨书 · InkBook  
+**仓库**：https://gitee.com/paulmark/inkbook （GitHub：https://github.com/Moxueliang/inkbook）  
 **作者**：paulmark（熊子峰）  
 **许可**：MIT License（见 `LICENSE`）
 
@@ -12,13 +12,13 @@
 唯一请求：请在你的项目 README、应用说明或「关于」页面保留出处，例如：
 
 ```text
-本项目的创意与原始文档来自「来自爱的信」(Letters from Love)
-https://gitee.com/paulmark/letters-from-love
+本项目的创意与原始文档来自「墨书」(InkBook)
+https://gitee.com/paulmark/inkbook
 作者：paulmark（熊子峰）
 Licensed under MIT.
 ```
 
-也可以简写为：「灵感与原始文档来自 [来自爱的信 · letters-from-love](https://gitee.com/paulmark/letters-from-love)（MIT）」。
+也可以简写为：「灵感与原始文档来自 [墨书 · InkBook](https://gitee.com/paulmark/inkbook)（MIT）」。
 
 ## 不需要做的事
 
@@ -27,7 +27,7 @@ Licensed under MIT.
 
 ## 注意
 
-- 「来自爱的信」：本仓库是公开创意与开源文档；不要用本项目做员工监控、考勤工牌、骚扰或诈骗。
+- 「墨书」：本仓库是公开创意与开源文档；不要用本项目做员工监控、考勤工牌、骚扰或诈骗。
 - 文档中的硬件规格（`docs/05`）：K8902 部分来自官方资料与 openLuat/LuatOS 出厂工程，仍以实际厂家资料/真机为准；其余硬件仍待确认。
 - K8902 可选 A02 Fast v3 双相快刷已在真机验证：`.luac` 加载成功、刷新约 6.8 秒（原生全刷约 30 秒），
   主人已确认水墨信笺观感正常；固件 `config.lua.example` 默认 `FAST_REFRESH = true`，可设 `false` 回退全刷。

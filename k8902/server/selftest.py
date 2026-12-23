@@ -68,6 +68,7 @@ from render import (  # noqa: E402
     DESIGN_HEIGHT,
     DESIGN_WIDTH,
     FRAME_BYTES,
+    FOOTER_BRAND_TEXT,
     FontError,
     LETTER_BASE_FONT_SIZE,
     LETTER_MAX_FONT_SIZE,
@@ -431,6 +432,14 @@ def _write_shell_previews(shell_base: Path, previews: dict[str, Image.Image]) ->
 
 def check_render(write_samples: bool, shell_base: Path | None) -> list[str]:
     notes: list[str] = []
+    if FOOTER_BRAND_TEXT != "墨书 · InkBook":
+        raise AssertionError(f"页脚品牌文案不符合预期：{FOOTER_BRAND_TEXT!r}")
+    footer_font = render_module.get_font(render_module.LONG_FOOTER_TEXT_SIZE, "footer")
+    long_footer_width = footer_font.getlength(FOOTER_BRAND_TEXT) / render_module.SUPERSAMPLE
+    if render_module.LONG_FOOTER_MARGIN_X + long_footer_width + 6 + 14 >= 340:
+        raise AssertionError(
+            f"长信页脚品牌文案过宽，可能与页码重叠：{long_footer_width:.1f}px"
+        )
     fonts = font_info()
     body_name = Path(fonts["body"]).name
     if not os.environ.get("LOVE_FONT") and ("ukai" in body_name.lower() or "NotoSerifCJK" in body_name):
@@ -711,10 +720,13 @@ def check_api() -> list[str]:
 
         resp = client.get("/")
         assert resp.status_code == 200
+        landing = resp.get_data(as_text=True)
+        assert "墨书 · K8902 本地服务" in landing, "本地服务首页缺少新品牌"
         resp = client.get(f"/send/{invite}")
         assert resp.status_code == 200
         html = resp.get_data(as_text=True)
-        assert "写一封来自爱的信" in html and "来自 · 宝贝" in html, "投信页缺少标题或默认来源"
+        assert "写一封墨书来信" in html and "来自 · 宝贝" in html, "投信页缺少标题或默认来源"
+        assert "<footer>墨书 · InkBook</footer>" in html, "投信页页脚缺少新品牌"
         assert 'maxlength="150"' in html and "一页最多" in html, "投信页缺少一页字数上限提示"
         assert client.get("/send/not-a-real-invite").status_code == 404
         resp = client.get("/api/v1/capabilities")
@@ -3951,7 +3963,7 @@ def check_firmware_fast_refresh() -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="来自爱的信 K8902 服务端自检")
+    parser = argparse.ArgumentParser(description="墨书 K8902 服务端自检")
     parser.add_argument(
         "--write-samples",
         action="store_true",
