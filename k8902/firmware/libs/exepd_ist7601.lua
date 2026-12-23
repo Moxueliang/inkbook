@@ -1,7 +1,8 @@
 -- 文件来源：openLuat/LuatOS（https://gitee.com/openLuat/LuatOS）
 -- module/Air8902/factory/libs/exepd_ist7601.lua @ master
 -- 版权归 openLuat/LuatOS 原作者所有；请同时遵守上游项目许可。
--- 本仓库仅原样复制用于 K8902 适配参考（v0.1 全刷使用固件内置 epd API，未调用本 Fast 双相接口）。
+-- 本仓库仅原样复制用于 K8902 适配参考（全刷仍使用固件内置 epd API；v0.2 可选快刷使用
+-- libs/a02fast_ist7601.lua（A02 Fast v3），未调用本文件的出厂 Fast 双相接口）。
 -- 原始文件头注释保留如下：
 -- IST7601 多级色彩驱动，当前硬件适配 Air8902 V0 和 HINK-T037A02-A1。
 -- 适用于固定 25 档波形的 Fast 双相静态整屏刷新。调用期间独占屏幕及 SPI0。

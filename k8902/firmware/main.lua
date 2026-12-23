@@ -1,8 +1,9 @@
--- 来自爱的信 · Letters from Love · 合宙 K8902（Air8902 V0 / Air780EHM）适配 v0.1
+-- 来自爱的信 · Letters from Love · 合宙 K8902（Air8902 V0 / Air780EHM）适配 v0.2
 -- 基于 openLuat/LuatOS module/Air8902/factory 出厂工程改写，仅用于开源项目演示；
 -- 尚未在真机烧录验证，请先阅读 k8902/README.md。
+-- v0.2.0：OSS 直读模式可选 A02 Fast v3 双相快刷（libs/a02fast_ist7601.lua，config.FAST_REFRESH）。
 PROJECT = "LettersFromLove"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 sys = require("sys")
 

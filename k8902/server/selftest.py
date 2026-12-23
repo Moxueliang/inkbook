@@ -17,6 +17,7 @@ import hmac
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -2646,6 +2647,57 @@ def _resolve_shell_base(arg_value: str | None) -> Path | None:
     return None
 
 
+def check_firmware_fast_refresh() -> list[str]:
+    notes: list[str] = []
+    lua = shutil.which("lua5.3") or shutil.which("lua")
+    if not lua:
+        notes.append("未找到 lua5.3/lua，跳过固件 A02 Fast v3 Lua 模拟测试")
+        return notes
+    firmware_dir = K8902_DIR / "firmware"
+    luac = shutil.which("luac5.3") or shutil.which("luac")
+    if luac:
+        for rel in (
+            "main.lua",
+            "fromlove.lua",
+            "libs/a02fast_ist7601.lua",
+            "libs/exepd_ist7601.lua",
+            "config.lua.example",
+        ):
+            result = subprocess.run(
+                [luac, "-p", str(firmware_dir / rel)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if result.returncode != 0:
+                raise AssertionError(
+                    f"Lua 语法检查失败 {rel}：{result.stderr}\n{result.stdout}"
+                )
+    script = SERVER_DIR / "test_fast_refresh.lua"
+    scenarios = ["driver", "fast_on", "fast_fallback", "fast_off", "legacy"]
+    for scenario in scenarios:
+        try:
+            result = subprocess.run(
+                [lua, str(script), str(firmware_dir), scenario],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise AssertionError(f"固件 Lua 模拟超时：{scenario}") from exc
+        if result.returncode != 0 or f"ok {scenario}" not in result.stdout:
+            raise AssertionError(
+                f"固件 Lua 模拟失败 {scenario}：\n"
+                f"stdout={result.stdout}\nstderr={result.stderr}"
+            )
+    notes.append(
+        "固件 Lua 模拟：A02 Fast v3 转换（36 种合法原生字节/172800 字节帧/非法帧/方向开关）、"
+        "清底+A/B 双相刷新时序与 SPI 相位数据、快刷异常自动回退 epd 全刷、"
+        "FAST_REFRESH 开关与旧服务端模式全部通过"
+    )
+    return notes
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="来自爱的信 K8902 服务端自检")
     parser.add_argument(
@@ -2666,6 +2718,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with _isolated_oss_env():
             render_notes = check_render(args.write_samples, shell_base)
+            firmware_notes = check_firmware_fast_refresh()
             api_notes = check_api()
             long_notes = check_long_and_loop()
             oss_notes = check_oss_inbox()
@@ -2682,6 +2735,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print("渲染自检通过：")
     for line in render_notes:
+        print(f"  - {line}")
+    print("固件 Lua 自检通过：")
+    for line in firmware_notes:
         print(f"  - {line}")
     print("服务端自检通过：")
     for line in api_notes:

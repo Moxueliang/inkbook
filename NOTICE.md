@@ -36,4 +36,8 @@ Licensed under MIT.
   [openLuat/LuatOS](https://gitee.com/openLuat/LuatOS) 的 `module/Air8902/factory`（Air8902 V0 / K8902）@ master；
   版权归 openLuat/LuatOS 原作者所有，使用时请同时遵守上游项目许可。
 - `k8902/firmware/libs/exepd_ist7601.lua` 为上述上游文件的原样复制（仅在前方补充来源说明，保留原始文件头注释）。
+- `k8902/firmware/libs/a02fast_ist7601.lua` 的双相快刷时序、波形常量与配色思路改编自
+  [openLuat/LuatOS](https://gitee.com/openLuat/LuatOS) 的
+  `module/Air8902/Desktop_Dashboard/code/a02fast.lua` 及 `docs/K8902-058/060-使用说明.md` @ master；
+  版权归 openLuat/LuatOS 原作者所有，文件名与文件头保留来源/许可说明，使用请遵守上游许可。
 - 本仓库新增的适配代码与文档仍按 MIT License 发布；`k8902/` 是社区开源适配，不是合宙官方产品。

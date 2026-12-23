@@ -26,4 +26,19 @@ return {
     REQUEST_TIMEOUT_MS = 15000,
     DOWNLOAD_TIMEOUT_MS = 30000,
     WAIT_4G_SECONDS = 30,
+
+    -- 可选：OSS 直读模式下的 A02 Fast v3 双相快刷（JD7601）。
+    -- 默认 false 走原生全刷（约 28–30 秒）；改为 true 开启快刷（参考板约 6.4 秒，K8902 需实测）。
+    -- 注意：快刷白底/黄色/彩色可能比全刷略灰或亮度下降；快刷失败会自动回退全刷。
+    FAST_REFRESH = false,
+
+    -- 可选：真机方向/字节序微调（正常情况保持 false；仅当快刷画面与全刷朝向不一致时再试）。
+    -- 快刷画面上下颠倒时试 FAST_ROTATE_180 = true；
+    -- 相邻两行/像素对颠倒时试 FAST_SWAP_NIBBLES = true；
+    -- 仅整体字节序相反时试 FAST_REVERSE_BYTES = true。
+    FAST_ROTATE_180 = false,
+    FAST_SWAP_NIBBLES = false,
+    FAST_REVERSE_BYTES = false,
+    -- 可选：A02 Fast v3 SPI 速度（默认 2000000）。
+    -- FAST_SPI_SPEED = 2000000,
 }

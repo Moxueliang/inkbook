@@ -12,6 +12,10 @@
 --   GET  {BASE_URL}{image_url}              -> /ram/love_picture.bin
 --   POST {BASE_URL}/api/v1/devices/{imei}/messages/{message_id}/ack
 --
+-- OSS 直读模式下可选 A02 Fast v3 双相快刷（config.FAST_REFRESH=true 时启用）：
+--   优先调用 libs/a02fast_ist7601.lua 把 172800 字节原生六色帧转成 A/B 两相缓冲快刷；
+--   快刷失败（BUSY 超时/SPI 异常/帧非法等）自动回退到 epd 全刷，保证不黑屏/不花屏。
+--
 -- 仅依赖固件内置 API（sys/http/json/socket/pm/fskv/gpio/hmeta/epd/mcu/io），
 -- 不依赖 excloud / libfota3 / httpplus，也不连接 EBOOK 平台。
 --
@@ -61,6 +65,43 @@ local OSS_MODE = MANIFEST_URL ~= ""
 local REQUEST_TIMEOUT_MS = tonumber(config.REQUEST_TIMEOUT_MS) or 15000
 local DOWNLOAD_TIMEOUT_MS = tonumber(config.DOWNLOAD_TIMEOUT_MS) or 30000
 local WAIT_4G_SECONDS = tonumber(config.WAIT_4G_SECONDS) or 30
+local FAST_REFRESH = config.FAST_REFRESH == true
+local FAST_OPTIONS = {
+    rotate_180 = config.FAST_ROTATE_180 == true,
+    swap_nibbles = config.FAST_SWAP_NIBBLES == true,
+    reverse_bytes = config.FAST_REVERSE_BYTES == true,
+    spi_speed = tonumber(config.FAST_SPI_SPEED),
+}
+local fast_driver = nil
+local fast_driver_checked = false
+local fast_runtime_ok = true
+
+local function get_fast_driver()
+    if fast_driver_checked then return fast_driver end
+    fast_driver_checked = true
+    for _, name in ipairs({ "a02fast_ist7601", "libs.a02fast_ist7601" }) do
+        local ok, mod = pcall(require, name)
+        if ok and type(mod) == "table" and type(mod.refresh_frame) == "function" then
+            fast_driver = mod
+            log.info(TAG, "A02 Fast v3 driver loaded", name)
+            return mod
+        end
+    end
+    -- 某些 LuatOS 工程 require 搜索路径不含 libs 子目录时，直接按脚本路径加载。
+    for _, path in ipairs({ "/luadb/libs/a02fast_ist7601.lua", "/luadb/a02fast_ist7601.lua" }) do
+        local chunk = loadfile and loadfile(path)
+        if chunk then
+            local ok, mod = pcall(chunk)
+            if ok and type(mod) == "table" and type(mod.refresh_frame) == "function" then
+                fast_driver = mod
+                log.info(TAG, "A02 Fast v3 driver loaded", path)
+                return mod
+            end
+        end
+    end
+    log.warn(TAG, "A02 Fast v3 driver unavailable, use full refresh")
+    return nil
+end
 
 local function config_ready()
     if OSS_MODE then
@@ -103,7 +144,7 @@ local function cut_panel_power()
     gpio.set(PANEL_POWER, 0)
 end
 
-local function draw(bin)
+local function draw_full(bin)
     local device, panel
     local started = mcu.ticks()
     gpio.set(PANEL_POWER, 1)
@@ -126,6 +167,29 @@ local function draw(bin)
     cut_panel_power()
     if not ok then log.error(TAG, "display", err) end
     return ok, (mcu.ticks() - started) * 1000 // mcu.hz()
+end
+
+local function draw_fast(bin)
+    local driver = get_fast_driver()
+    if not driver then return nil, "driver unavailable" end
+    local called, result, info = pcall(driver.refresh_frame, bin, FAST_OPTIONS)
+    cut_panel_power()
+    if not called then return nil, result end
+    if not result then return nil, info end
+    return true, info or 0
+end
+
+local function draw(bin)
+    if OSS_MODE and FAST_REFRESH and fast_runtime_ok then
+        local fast_ok, fast_result = draw_fast(bin)
+        if fast_ok then
+            log.info(TAG, "displayed fast oss page", fast_result, "ms")
+            return true, fast_result
+        end
+        fast_runtime_ok = false
+        log.warn(TAG, "A02 Fast v3 failed, fallback to full refresh", tostring(fast_result))
+    end
+    return draw_full(bin)
 end
 
 local function read_single_picture(path)
