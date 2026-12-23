@@ -959,15 +959,35 @@ def check_long_and_loop() -> list[str]:
             raise AssertionError("seed 信件入队顺序不是按 order 排列")
 
         first_page_id = seed_ids[0]
-        for index, expected_id in enumerate(seed_ids, 1):
+
+        def fetch_and_ack(
+            expected_id: str,
+            *,
+            expect_kind: str | None = None,
+            expect_loop: bool | None = None,
+            expect_title: str | None = None,
+            expect_page_no: int | None = None,
+            expect_page_count: int | None = None,
+        ) -> dict:
             resp = client.get(f"/api/v1/devices/{seed_device}/next", headers=seed_auth)
             assert resp.status_code == 200, resp.get_data(as_text=True)
             body = resp.get_json()
-            assert body["message_id"] == expected_id
-            assert body["kind"] == "daughter" and body["loop"] is True
-            if index == 1:
-                assert body["title"] == letters_data[0]["title"]
-                assert body["page_no"] == 1
+            if body["message_id"] != expected_id:
+                raise AssertionError(
+                    "取信顺序异常：期望 "
+                    f"{expected_id}，实际 {body['message_id']}"
+                    f"（{body.get('title')} p{body.get('page_no')}/{body.get('page_count')}）"
+                )
+            if expect_kind is not None and body.get("kind") != expect_kind:
+                raise AssertionError(f"kind 异常：{body}")
+            if expect_loop is not None and body.get("loop") is not expect_loop:
+                raise AssertionError(f"loop 异常：{body}")
+            if expect_title is not None and body.get("title") != expect_title:
+                raise AssertionError(f"title 异常：{body}")
+            if expect_page_no is not None and body.get("page_no") != expect_page_no:
+                raise AssertionError(f"page_no 异常：{body}")
+            if expect_page_count is not None and body.get("page_count") != expect_page_count:
+                raise AssertionError(f"page_count 异常：{body}")
             image_resp = client.get(body["image_url"], headers=seed_auth)
             assert image_resp.status_code == 200
             validate_frame(image_resp.get_data())
@@ -977,6 +997,75 @@ def check_long_and_loop() -> list[str]:
                 json={"shown_seconds": 30},
             )
             assert ack.status_code == 200, ack.get_json()
+            return body
+
+        # 先读女儿信第 1 页（loop=1）
+        fetch_and_ack(
+            seed_ids[0],
+            expect_kind="daughter",
+            expect_loop=True,
+            expect_title=letters_data[0]["title"],
+            expect_page_no=1,
+            expect_page_count=first_letter_pages,
+        )
+
+        # 中途通过 invite 投一条 loop=0 多页长信：应先于女儿信后续页显示，且不丢页/不乱序
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        seed_invite_row = conn.execute(
+            "SELECT token FROM invites WHERE device_id = ? AND revoked = 0 "
+            "ORDER BY created_at, rowid LIMIT 1",
+            (seed_device,),
+        ).fetchone()
+        conn.close()
+        if seed_invite_row is None:
+            raise AssertionError("seed 设备缺少投信 invite")
+        seed_invite = seed_invite_row["token"]
+        loop0_title = "普通长信 · 中途插入"
+        loop0_text = (
+            "这是一条中途插入的普通长信，用来验证排队优先级。\n\n"
+            "普通笔记和 OSS 来信的 loop=0，应该先于还没读完的女儿信显示；"
+            "但是它不能打断女儿信的分页顺序，也不能让女儿信丢页。"
+            "等这条普通长信的所有页面都显示并确认之后，设备应该继续看到女儿信的下一未读页。"
+            "如果中途有更多普通消息，同样按 created_at、rowid 的先后顺序排队显示。\n\n"
+            "—— 测试落款"
+        )
+        resp = client.post(
+            f"/api/v1/invites/{seed_invite}/messages",
+            json={
+                "text": loop0_text,
+                "from_label": "妈妈",
+                "title": loop0_title,
+                "kind": "note",
+            },
+        )
+        assert resp.status_code == 201, resp.get_json()
+        loop0_resp = resp.get_json()
+        loop0_ids = loop0_resp["message_ids"]
+        loop0_pages = loop0_resp["page_count"]
+        if loop0_pages < 2 or len(loop0_ids) != loop0_pages:
+            raise AssertionError(f"插入的 loop=0 长信应分页为多页：{loop0_resp}")
+        for index, expected_id in enumerate(loop0_ids, 1):
+            fetch_and_ack(
+                expected_id,
+                expect_kind="note",
+                expect_loop=False,
+                expect_title=loop0_title,
+                expect_page_no=index,
+                expect_page_count=loop0_pages,
+            )
+
+        # loop=0 长信读完后回到女儿信原来的下一未读页（第 2 页），继续按序读完
+        for index in range(2, len(seed_ids) + 1):
+            expected_row = seed_rows[index - 1]
+            fetch_and_ack(
+                seed_ids[index - 1],
+                expect_kind="daughter",
+                expect_loop=True,
+                expect_title=expected_row["title"],
+                expect_page_no=int(expected_row["page_no"]),
+                expect_page_count=int(expected_row["page_count"]),
+            )
 
         # 最后一页 ack 后，/next 自动重置 loop=1 消息并回到第一页
         resp = client.get(f"/api/v1/devices/{seed_device}/next", headers=seed_auth)
@@ -987,17 +1076,39 @@ def check_long_and_loop() -> list[str]:
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         reset_rows = conn.execute(
-            "SELECT status, shown_at, acked_at FROM messages WHERE device_id = ?",
+            "SELECT status, loop, shown_at, acked_at FROM messages WHERE device_id = ?",
             (seed_device,),
         ).fetchall()
         conn.close()
         if any(
-            row["status"] != "pending"
-            or row["shown_at"] is not None
-            or row["acked_at"] is not None
+            row["loop"] == 1
+            and (
+                row["status"] != "pending"
+                or row["shown_at"] is not None
+                or row["acked_at"] is not None
+            )
             for row in reset_rows
         ):
             raise AssertionError("loop 重置后 ack/状态未清空")
+        if any(row["loop"] == 0 and row["status"] != "acked" for row in reset_rows):
+            raise AssertionError("循环重置不应影响 loop=0 普通消息")
+
+        # 循环回到第一页后，新来的 loop=0 短笔记仍优先；女儿信第一页保持未读
+        resp = client.post(
+            f"/api/v1/invites/{seed_invite}/messages",
+            json={"text": "插播一条普通短笔记", "from_label": "妈妈", "kind": "note"},
+        )
+        assert resp.status_code == 201
+        short_note_id = resp.get_json()["message_id"]
+        fetch_and_ack(short_note_id, expect_kind="note", expect_loop=False)
+        resp = client.get(f"/api/v1/devices/{seed_device}/next", headers=seed_auth)
+        assert resp.status_code == 200
+        assert resp.get_json()["message_id"] == first_page_id
+        assert resp.get_json()["loop"] is True
+        notes.append(
+            f"排队优先级：loop=0 多页长信插队优先（{loop0_pages} 页）"
+            f"→ 回到 loop=1 下一未读页（共 {len(seed_ids)} 页）→ 循环重置回第一页"
+        )
         # 普通 loop=0 设备仍为 204，不受循环队列影响
         resp = client.get(f"/api/v1/devices/{device_id}/next", headers=auth)
         assert resp.status_code == 204
@@ -1013,10 +1124,19 @@ def check_long_and_loop() -> list[str]:
         conn.row_factory = sqlite3.Row
         new_rows = conn.execute(
             "SELECT id, kind, loop, status FROM messages WHERE device_id = ? "
+            "AND (kind = 'daughter' OR loop = 1) "
             "ORDER BY created_at, rowid",
             (seed_device,),
         ).fetchall()
+        preserved_loop0 = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE device_id = ? AND loop = 0",
+            (seed_device,),
+        ).fetchone()[0]
         conn.close()
+        if preserved_loop0 != loop0_pages + 1:
+            raise AssertionError(
+                f"seed 重跑不应删除 loop=0 普通消息：{preserved_loop0} vs {loop0_pages + 1}"
+            )
         new_ids = [row["id"] for row in new_rows]
         if len(new_rows) != total_seed_pages:
             raise AssertionError(

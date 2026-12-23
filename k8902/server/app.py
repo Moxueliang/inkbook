@@ -690,11 +690,14 @@ def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
             SELECT id, from_label, text, created_at, kind, title,
                    page_no, page_count, loop
             FROM messages
-            WHERE device_id = ? AND status = 'pending'
+            WHERE device_id = ? AND status = 'pending' AND loop = ?
             ORDER BY created_at ASC, rowid ASC
             LIMIT 1
             """
-        row = db.execute(next_sql, (device["id"],)).fetchone()
+        # 优先显示 loop=0 的普通/note/OSS 来信；没有普通 pending 时才轮到 loop=1 的女儿信。
+        row = db.execute(next_sql, (device["id"], 0)).fetchone()
+        if row is None:
+            row = db.execute(next_sql, (device["id"], 1)).fetchone()
         if row is None:
             # 循环队列：没有 pending 时，把本设备所有 loop=1 且已 ack 的消息
             # 重置为 pending（清空 ack），让女儿的信读完自动回到第一封。
@@ -712,7 +715,7 @@ def create_app(data_dir: str | Path | None = None, seed: bool = True) -> Flask:
                 db.rollback()
                 return jsonify(error=f"读取消息失败：{exc}"), 500
             if cursor.rowcount:
-                row = db.execute(next_sql, (device["id"],)).fetchone()
+                row = db.execute(next_sql, (device["id"], 1)).fetchone()
         if row is None:
             return "", 204, {"Cache-Control": "no-store"}
 

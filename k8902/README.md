@@ -178,7 +178,7 @@ python3 app.py --create-device 861234567890123 --name 我的工牌 --label 宝�
 |---|---|---|---|
 | GET | `/send/<invite_token>` | 无 | 极简投递页（手机浏览器打开即可发信） |
 | POST | `/api/v1/invites/<invite_token>/messages` | 无（凭邀请码） | JSON 或表单：`text`（1–6000 字）、`from_label`、`title`（可选，≤100 字）、`kind`（可选，`message`/`note`/`daughter`，默认 `message`）；短文单页，长文自动分页、每页一条入队；返回 `201` + `message_id`（第一页）、`message_ids`、`page_count` 等 |
-| GET | `/api/v1/devices/<device_id>/next` | `Authorization: Bearer <device_token>` | 取最早一条待显示消息（一页一屏）；无消息返回 `204`；响应含 `message_id`、`image_url`、`image_bytes`、`kind`、`title`、`page_no`、`page_count`、`loop` 等 |
+| GET | `/api/v1/devices/<device_id>/next` | `Authorization: Bearer <device_token>` | 一页一屏取待显示消息：优先取 `loop=0` pending（普通/note/OSS 来信，`created_at`/`rowid` 升序），没有再取 `loop=1` pending（女儿信按页序）；无消息返回 `204`；响应含 `message_id`、`image_url`、`image_bytes`、`kind`、`title`、`page_no`、`page_count`、`loop` 等 |
 | GET | `/api/v1/images/<message_id>.bin` | `Authorization: Bearer <device_token>` | 下载该消息的 172800 字节点阵（只允许消息所属设备的 token） |
 | POST | `/api/v1/devices/<device_id>/messages/<message_id>/ack` | `Authorization: Bearer <device_token>` | 确认已显示；幂等；可带 `shown_at`、`shown_seconds` |
 
@@ -195,10 +195,15 @@ python3 app.py --create-device 861234567890123 --name 我的工牌 --label 宝�
   设备端无需改逻辑：每次侧键短按请求 `/next` 拿下一页并下载对应 `.bin`，显示后 ack 即可；
   第一页顶部显示标题，页脚带 `来自爱的信 · letters-from-love` 和清晰页码 `1/N`。
   超过 6000 字返回 `400` 明确错误；空文本、敏感词/链接仍会被拒绝（对全文校验）。
-- **循环队列（女儿的信读完自动回第一封）**：`loop=1` 的消息（`kind='daughter'`）全部 ack 后，
-  下一次 `/next` 发现没有任何 pending 消息时，会把该设备所有 `loop=1` 且已 ack 的消息重置为
-  `pending`（清空 `shown_at`/`acked_at`），并交回最早一封，因此 11 封信会自动回到第一封，可反复看。
-  `loop=0` 的普通消息不受影响：读完后 `/next` 仍返回 `204`。
+- **排队优先级（普通/OSS 来信优先于女儿信）**：`/next` 先取待显示的 `loop=0` pending 消息
+  （普通、`note`、OSS 来信，仍按 `created_at ASC, rowid ASC`）；只有没有 `loop=0` pending 时，
+  才取最早的 `loop=1` pending 消息。中途新来的 `loop=0` 长信（多页）会完整按页优先显示，不会打断或
+  丢失女儿信当前分页进度：loop=0 各页读完并 ack 后，`/next` 继续回到女儿信的下一未读页；普通笔记之间
+  也按 `created_at`/`rowid` 单独按序显示。
+- **循环队列（女儿的信读完自动回第一封）**：所有 pending（含 `loop=0` 和 `loop=1`）都没有时，
+  若存在 `loop=1` 且已 ack 的消息，下一次 `/next` 会把该设备所有 `loop=1` 且已 ack 的消息重置为
+  `pending`（清空 `shown_at`/`acked_at`），并交回最早一封（第一页），因此 11 封信会自动回到第一封，可反复看。
+  `loop=0` 的普通消息不受影响：读完后不会重置，`/next` 仍返回 `204`。
 - **Flash / 手机投递调用方式**：手机 Flash 软件或任意 HTTP 客户端都知道投信链接里的
   `invite_token` 后，直接 `POST /api/v1/invites/<invite_token>/messages`，
   JSON 字段为 `text`（必填，1–6000 字）、`from_label`（可选，如 `爸爸`/`宝贝`）、`title`（可选，≤100 字）、
@@ -263,7 +268,7 @@ Inbox JSON 示例：
 - **自动同步**：`GET /api/v1/devices/<device_id>/next` 通过鉴权后、取消息前，若 OSS 配置齐全会先同步该设备的
   inbox；ListObjects 按 `LastModified`/`Key` 排序，已导入的 oss key 记在数据库 `oss_imports` 表避免重复，
   新对象经 JSON 字段校验后按长信分页逻辑入队（`kind` 取 JSON 的 `kind`，默认 `note`；`from_label` 取 JSON
-  的 `from_label`；`loop=0`）。单个坏对象（JSON 解析失败、缺 `text`、`device` 不匹配等）只会记日志并跳过，
+  的 `from_label`；`loop=0`，因此会优先于女儿信显示）。单个坏对象（JSON 解析失败、缺 `text`、`device` 不匹配等）只会记日志并跳过，
   不影响其他对象；OSS 同步失败也不会阻塞 `/next`，仍会返回已有 pending 消息或 `204`。
   即使 JSON 内容更新，只要使用了新的 key 名就会再次入队；重复 key 不会重复入队。未配置 OSS 时保持原行为。
 - **手动同步 CLI**：
@@ -426,6 +431,8 @@ python3 selftest.py --write-samples
 黄色索引为 0，朱红/墨绿/淡青只出现在印章/竹叶/水纹区域，远山点阵疏密在 3%–35% 之间；
 `selftest.py` 还覆盖长文本 POST 自动分页、每页 172800 字节与合法索引、逐页 `/next`→ack→`204`（loop=0）、
 `seed_letters.py` 导入后 loop=1 读完自动回到第一页（幂等重跑不翻倍）以及旧库自动补列迁移；
+排队优先级（loop=1 多页种子 + 中途插入 loop=0 多页长信时先出完 loop=0 各页，再回到 loop=1 下一未读页，
+全读完后循环回第一页）也已覆盖；
 OSS inbox 使用本地 mock OSS HTTP 服务验证了 V1 签名 List/Get/Put、`/next` 自动同步并分页入队、
 重复 sync 去重、新 key 再入队、坏 JSON 跳过、同步失败不阻塞 `/next`，以及 `oss_inbox.py` CLI 与
 `upload_letters_to_oss.py`；
