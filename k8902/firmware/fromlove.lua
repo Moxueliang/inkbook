@@ -12,7 +12,7 @@
 --   GET  {BASE_URL}{image_url}              -> /ram/love_picture.bin
 --   POST {BASE_URL}/api/v1/devices/{imei}/messages/{message_id}/ack
 --
--- OSS 直读模式下可选 A02 Fast v3 双相快刷（config.FAST_REFRESH=true 时启用）：
+-- OSS 直读模式下默认启用 A02 Fast v3 双相快刷（config.FAST_REFRESH=false 可关闭回退全刷）：
 --   优先调用 libs/a02fast_ist7601.lua 把 172800 字节原生六色帧转成 A/B 两相缓冲快刷；
 --   快刷失败（BUSY 超时/SPI 异常/帧非法等）自动回退到 epd 全刷，保证不黑屏/不花屏。
 --
@@ -65,7 +65,8 @@ local OSS_MODE = MANIFEST_URL ~= ""
 local REQUEST_TIMEOUT_MS = tonumber(config.REQUEST_TIMEOUT_MS) or 15000
 local DOWNLOAD_TIMEOUT_MS = tonumber(config.DOWNLOAD_TIMEOUT_MS) or 30000
 local WAIT_4G_SECONDS = tonumber(config.WAIT_4G_SECONDS) or 30
-local FAST_REFRESH = config.FAST_REFRESH == true
+-- 默认开启快刷；仅当 config.lua 显式设置 FAST_REFRESH = false 时关闭并改走全刷。
+local FAST_REFRESH = config.FAST_REFRESH ~= false
 local FAST_OPTIONS = {
     rotate_180 = config.FAST_ROTATE_180 == true,
     swap_nibbles = config.FAST_SWAP_NIBBLES == true,

@@ -1,5 +1,5 @@
 -- Lua 5.3 本地模拟测试：A02 Fast v3 驱动转换/刷新、fromlove 开关与回退、旧服务端模式。
--- 用法： lua5.3 test_fast_refresh.lua <firmware_dir> <driver|fast_on|fast_luac|fast_lua_fallback|fast_fallback|fast_off|legacy>
+-- 用法： lua5.3 test_fast_refresh.lua <firmware_dir> <driver|fast_on|fast_default|fast_luac|fast_lua_fallback|fast_fallback|fast_off|legacy>
 local firmware_dir = arg[1] or "../firmware"
 local scenario = arg[2] or "driver"
 local real_loadfile = loadfile
@@ -367,6 +367,9 @@ local function assert_fromlove()
             MANIFEST_URL = "https://bucket.example/manifest.json?sig=1",
             FAST_REFRESH = true,
         },
+        fast_default = {
+            MANIFEST_URL = "https://bucket.example/manifest.json?sig=1",
+        },
         fast_luac = {
             MANIFEST_URL = "https://bucket.example/manifest.json?sig=1",
             FAST_REFRESH = true,
@@ -446,19 +449,19 @@ local function assert_fromlove()
         return false
     end
 
-    if scenario == "fast_on" then
-        assert(state.full_draw_bin == nil, "fast_on unexpectedly used full draw")
-        assert(state.full_refresh_count == 0, "fast_on unexpectedly used full refresh")
+    if scenario == "fast_on" or scenario == "fast_default" then
+        assert(state.full_draw_bin == nil, scenario .. " unexpectedly used full draw")
+        assert(state.full_refresh_count == 0, scenario .. " unexpectedly used full refresh")
         local driver = require("a02fast_ist7601")
         local expected_a, expected_b = driver.from_native(state.frame)
         local phases = extract_fast_phases(state.spi_events)
-        assert(#phases == 3, "fast_on expected 3 phases")
-        assert(phases[2] == expected_a and phases[3] == expected_b, "fast_on phase data mismatch")
-        assert(log_has("displayed fast oss page"), "fast_on missing fast display log")
+        assert(#phases == 3, scenario .. " expected 3 phases")
+        assert(phases[2] == expected_a and phases[3] == expected_b, scenario .. " phase data mismatch")
+        assert(log_has("displayed fast oss page"), scenario .. " missing fast display log")
         for _, req in ipairs(state.http_requests) do
             assert(not req.headers.Authorization, "OSS fast request should not carry Authorization")
         end
-        print("ok fast_on")
+        print("ok " .. scenario)
     elseif scenario == "fast_luac" or scenario == "fast_lua_fallback" then
         assert(state.full_draw_bin == nil, scenario .. " unexpectedly used full draw")
         assert(state.full_refresh_count == 0, scenario .. " unexpectedly used full refresh")

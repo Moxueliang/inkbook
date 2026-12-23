@@ -1,12 +1,12 @@
-# 合宙 K8902 电子工牌适配（v0.2.1 MVP：大字信笺 + 可选 A02 Fast v3 快刷）
+# 合宙 K8902 电子工牌适配（v0.2.2 MVP：大字信笺 + 默认 A02 Fast v3 快刷）
 
 > 这是「来自爱的信」在 **合宙 K8902 电子工牌（Air8902 V0 / Air780EHM）** 上的第一个可烧录 MVP：
 > LuatOS Lua 固件负责联网取图、刷六色墨水屏并按侧键翻下一封；Python 服务端负责把来信渲染成
 > 172800 字节的 6 色 4-bit 点阵并投递到设备。
 >
-> **重要：本版本主要在模拟环境验证；快刷 `.luac` 加载已由真机日志确认成功、实测约 6.8 秒，但大字版/快刷
-> 最终观感与颜色取舍、屏幕方向/半字节顺序、4G/PSM+ 时序等仍待真机最终确认。**
-> 真机调试时请按「已知限制」里的方法校准。请勿把它当成已经量产验证的固件。
+> **重要：本版本已在真机验证 A02 Fast v3 快刷（`.luac` 加载成功、约 6.8 秒，主人已确认观感正常）并默认开启；
+> 屏幕方向/半字节顺序、4G/PSM+ 时序等其余流程仍主要在模拟环境验证，真机继续调试时请按「已知限制」校准。**
+> 请勿把它当成已经量产验证的完整固件。
 
 本项目属于 [来自爱的信 · Letters from Love](../README.md)，遵循 MIT License；底层屏幕/低功耗逻辑改写自
 [openLuat/LuatOS](https://gitee.com/openLuat/LuatOS) 的 `module/Air8902/factory` 出厂工程，来源署名见 [`NOTICE.md`](../NOTICE.md)。
@@ -29,7 +29,7 @@
 | 逻辑点阵缓冲区 | **720×480**（`panel:drawIndex4(0, 0, 720, 480, bin)`，出厂平台做竖横转换），stride **360** 字节/行 |
 | 帧大小 | `720 × 480 / 2 = 172800` 字节，4-bit 六色索引，2 像素/字节 |
 | 颜色索引 | `0x0` 黑、`0x1` 白、`0x2` 黄、`0x3` 红、`0x5` 蓝、`0x6` 绿（`0x4` 非法） |
-| 刷新 | 全刷 `panel:refresh(epd.FULL).wait()`，约 30 秒；OSS 直读可选 A02 Fast v3 双相快刷（`FAST_REFRESH=true`，参考板约 6.4 秒，K8902 真机日志约 6.8 秒，观感待确认）；之后 `panel:sleep(epd.SLEEP_DEEP)` |
+| 刷新 | OSS 直读默认 A02 Fast v3 双相快刷（`FAST_REFRESH=true`，K8902 真机实测约 6.8 秒，主人已确认观感正常；设 `false` 可回退全刷约 30 秒）；之后 `panel:sleep(epd.SLEEP_DEEP)` |
 | 侧键 | `gpio.PWR_KEY` 低电平按下；短按（< 3 秒）取下一封，长按用于开机/唤醒 |
 | USB 检测 | `gpio.WAKEUP1`（VBUS 插入为高） |
 | 外置看门狗 | GPIO24（喂狗反相波形见 `fromlove.lua` / 出厂 `gallery.lua`） |
@@ -64,7 +64,7 @@ k8902/
 │   ├── fromlove.lua              # 业务模块：取信、下载、刷屏、ack、侧键、看门狗、PSM+
 │   ├── config.lua.example        # 配置示例：复制为 config.lua 填 MANIFEST_URL（OSS 直读）或 BASE_URL/DEVICE_TOKEN
 │   ├── libs/
-│   │   ├── a02fast_ist7601.lua   # 可选 A02 Fast v3 双相快刷驱动（移植自 openLuat/LuatOS Air8902 Desktop_Dashboard）
+│   │   ├── a02fast_ist7601.lua   # 默认 A02 Fast v3 双相快刷驱动（可设 FAST_REFRESH=false 回退；移植自 openLuat/LuatOS）
 │   │   └── exepd_ist7601.lua     # 取自 openLuat/LuatOS Air8902 出厂工程（保留原始文件头与来源注释）
 │   └── res/
 │       └── default_love.bin      # 预置默认画面（172800 字节，首次开机无新信时显示）
@@ -103,13 +103,13 @@ k8902/
      （默认 `loop` 为空，没有新信时保持当前画面）；显示成功后分别推进对应 cursor；
    - 用页里的预签名 `url` 下载 **172800** 字节点阵到 `/ram/love_picture.bin`（不带 Authorization），
      沿用重试/尺寸校验；成功后保存 cursor，**不再 POST ack**；
-   - 刷屏路径：若 `config.FAST_REFRESH=true`，先尝试 **A02 Fast v3 双相快刷**
-     （`libs/a02fast_ist7601.lua` 把 172800 字节原生六色帧按 36 种合法原生字节组合查表生成 A/B 两相，
-     再按官方时序「清底 WF → A 相 WA → B 相 WB」发送；参考板约 6.4 秒，K8902 真机日志约 6.8 秒）。
+   - 刷屏路径：OSS 直读默认启用 **A02 Fast v3 双相快刷**（`config.FAST_REFRESH=false` 时才关闭；
+     `libs/a02fast_ist7601.lua` 把 172800 字节原生六色帧按 36 种合法原生字节组合查表生成 A/B 两相，
+     再按官方时序「清底 WF → A 相 WA → B 相 WB」发送；K8902 真机实测约 6.8 秒，全刷约 30 秒）。
      快刷成功即完成显示；若编译/加载驱动失败、原生帧非法、BUSY 超时、SPI 短写或绘制异常，
      会记录警告并**自动回退**现有的 `epd.open` → `panel:drawIndex4` → `panel:refresh(epd.FULL).wait()`
      全刷路径（本次启动后续页面也直接走全刷），不推进 cursor 直到兜底全刷成功，保证不黑屏/不花屏；
-   - `FAST_REFRESH=false`（默认）时保持原全刷路径，不加载快刷驱动；
+   - 显式设置 `FAST_REFRESH=false` 时保持原全刷路径，不加载快刷驱动；
    - 没有可显示页、网络失败、点阵大小不对或绘制失败：保持当前画面，只打日志，不推进 cursor。
 4. `MANIFEST_URL` 为空时回退到旧的**自建服务端模式**：
    - `GET {BASE_URL}/api/v1/devices/{imei}/next`，带 `Authorization: Bearer {DEVICE_TOKEN}`；
@@ -144,9 +144,9 @@ cp config.lua.example config.lua
 - `BASE_URL`：自建服务地址，不要以 `/` 结尾，例如 `http://192.168.1.20:5000` 或 `https://love.example.com`；
 - `DEVICE_TOKEN`：服务端为该设备生成的设备令牌（`python3 app.py --list` 或创建设备时打印）；
 - `REQUEST_TIMEOUT_MS`、`DOWNLOAD_TIMEOUT_MS`、`WAIT_4G_SECONDS`：可选超时参数。
-- `FAST_REFRESH`：可选布尔，**默认 `false`**；设为 `true` 在 OSS 直读模式启用 A02 Fast v3 双相快刷：
+- `FAST_REFRESH`：可选布尔，**默认 `true`**；OSS 直读模式默认启用 A02 Fast v3 双相快刷，显式设为 `false` 可切回原生全刷：
   ```lua
-  FAST_REFRESH = true,          -- 开启快刷；改回 false 即切回原生全刷
+  FAST_REFRESH = true,          -- 默认开启快刷；改回 false 即切回原生全刷
   FAST_ROTATE_180 = false,      -- 快刷画面上下颠倒时再试 true
   FAST_SWAP_NIBBLES = false,    -- 相邻两行/像素对颠倒时再试 true
   FAST_REVERSE_BYTES = false,   -- 仅整体字节序相反时再试 true
@@ -155,7 +155,7 @@ cp config.lua.example config.lua
 
 > `config.lua` 包含设备令牌/长期预签名 URL，属于私人配置，已加入 `.gitignore`，请不要提交真实值。
 
-### 可选快刷（A02 Fast v3）
+### A02 Fast v3 双相快刷（默认开启）
 
 - **来源与许可**：`libs/a02fast_ist7601.lua` 移植/改编自 openLuat/LuatOS
   `module/Air8902/Desktop_Dashboard/code/a02fast.lua` 及 `docs/K8902-058/060-使用说明.md`
@@ -167,12 +167,13 @@ cp config.lua.example config.lua
   查表得到 A/B 两相各 172800 字节（`AV/BV` 双相码与官方看板一致：黑 0、白 23、红 44、黄 62、蓝 32、绿 53）。
   按 039/058 约定按物理帧顺序直接转换，默认不再做坐标旋转；实测若与全刷朝向不一致，可用
   `FAST_ROTATE_180` / `FAST_SWAP_NIBBLES` / `FAST_REVERSE_BYTES` 微调（默认均为 false，和现有全刷朝向一致）。
-- **预期耗时**：官方 038/058 参考板约 **6.4 秒**（原生全刷约 28–30 秒）；K8902 真机日志实测约 **6.8 秒**
-  （clear drf ≈ 2.5s、A drf ≈ 1.1s + B 相，总 6775ms），最终耗时/观感仍以实屏为准；
+- **真机耗时**：官方 038/058 参考板约 **6.4 秒**（原生全刷约 28–30 秒）；K8902 真机实测约 **6.8 秒**
+  （clear drf ≈ 2.5s、A drf ≈ 1.1s + B 相，总 6775ms），相比全刷约 30 秒显著加快，主人已确认观感正常；
   日志会打印 `fast clear/A/B/total ... ms`、`displayed fast oss page ... ms`，网络下载/校验耗时另计。
 - **颜色取舍**：官方 060 提到 Fast-64 波形最亮中性白约 L*=56、黄色约 L*=53，白底/黄色/彩色可能比原生全刷
   略灰或亮度下降；我们的水墨黑字+宣纸白底通常可接受，但朱红小印/竹叶/水纹等小面积装饰可能变淡。
-  因尚未真机确认观感，**默认 `FAST_REFRESH=false`**；真机测速/看效果后可改为 true，若观感不可接受改回 false 即可。
+  K8902 真机实测观感已获主人确认正常，因此**默认 `FAST_REFRESH=true`**；若你更偏好原生全彩保真或用于其他图片内容，
+  可设 `FAST_REFRESH=false` 回退全刷（约 30 秒）。
 - **失败回退**：快刷驱动先做帧长/合法字节校验再开屏；任何转换异常、BUSY 超时、SPI 短写、电源/绘制异常都会被
   `pcall` 捕获，释放 SPI/GPIO 并切断屏电源后自动执行现有 `panel:drawIndex4 + refresh(epd.FULL)` 全刷
   （本次启动后续页面不再重试快刷）；只有最终刷屏成功才推进 OSS cursor，避免黑屏/花屏或丢页。
@@ -185,9 +186,9 @@ cp config.lua.example config.lua
   （或 `.lua`），以及是否使用了旧版只查 `.lua` 的固件。
 - **测试**：`test_fast_refresh.lua` 用 Lua 5.3 模拟 `sys/gpio/spi/epd/mcu/http/fskv`，覆盖 36 种原生字节转换、
   172800 字节帧长度、非法帧拒绝、方向开关、清底/A/B 发送数据、快刷异常回退全刷、`FAST_REFRESH` 开关和
-  旧服务端模式；`selftest.py` 检测到 `lua5.3` 时自动运行这 5 个场景。
+  旧服务端模式；`selftest.py` 检测到 `lua5.3` 时自动运行全部 8 个场景（含默认开启、`.luac` 优先与 `.lua` 回退）。
 
-### Luatools 烧录步骤（未真机验证，按出厂流程整理）
+### Luatools 烧录步骤（按出厂流程整理；A02 Fast v3 快刷已在真机验证）
 
 1. 安装并打开合宙 Luatools，准备 **Air780EHM V2058 114** 底包（出厂固件要求，`fromlove.lua` 会断言 `epd.MODEL_JD7601`）；
 2. 新建/打开项目，脚本目录选择 `k8902/firmware`，入口文件为 `main.lua`；
@@ -580,7 +581,7 @@ python3 selftest.py --write-samples
 4. 固件侧：复制 `config.lua.example` 为 `config.lua`，填 `BASE_URL = "http://<服务器局域网IP>:5000"` 与 `DEVICE_TOKEN`，
    按 Luatools 步骤烧录；插 USB 上电，观察日志出现 `fromlove boot` 与 `watchdog feed pulse sent`；
 5. **侧键短按**（或断电重启）触发取信：设备应依次打印 `download 200`、`displayed love message ...`、`ack ok ...`，
-   墨水屏完成刷屏（默认全刷约 30 秒；若 `config.lua` 设 `FAST_REFRESH = true`，OSS 直读模式会先尝试 A02 Fast v3 快刷，日志见 `fast clear/A/B/total ... ms`，K8902 真机日志约 6.8 秒，观感待确认）；
+   墨水屏完成刷屏（OSS 直读模式默认走 A02 Fast v3 快刷，真机实测约 6.8 秒，主人已确认观感正常；设 `FAST_REFRESH=false` 可回退全刷约 30 秒，日志见 `fast clear/A/B/total ... ms`）；
 6. 服务端侧验证：`python3 app.py --list` 或查看数据库，消息状态应为 `acked`；再次 `curl .../next` 返回 `204`；
    再发一封 → 再短按侧键 → 屏幕更新为下一封；
 7. 无新信（`204`）或网络失败时短按，屏幕保持原画面不变；拔出 USB 空闲后设备进入 PSM+，再短按侧键应唤醒取信。
@@ -611,21 +612,22 @@ OSS inbox 使用本地 mock OSS HTTP 服务验证了 V1 签名 List/Get/Put、`/
 真实启动 Flask 后用 curl 跑通发信（JSON/表单）→ `next` → 下载 172800 字节 → `ack` → `204`；
 Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境跑通「取信→下载→drawIndex4(172800)→ack→空闲」控制流；
 快刷使用 `test_fast_refresh.lua` 验证了 36 种原生字节转换、清底+A/B 相位数据、`.luac` 优先与 `.lua`
-回退加载顺序、快刷异常自动回退全刷、`FAST_REFRESH` 开关（开启/关闭）以及旧服务端模式不加载快刷驱动。
+回退加载顺序、默认开启/false 关闭开关、快刷异常自动回退全刷以及旧服务端模式不加载快刷驱动。
 
 ---
 
 ## 7. 已知限制与未验证项
 
-- **未上真机**：以上流程在 x86 Linux 上用模拟环境与 Flask 自测通过，没有 K8902 实机烧录验证。
+- **真机验证范围**：A02 Fast v3 快刷已在 K8902 真机验证（`.luac` 加载成功、约 6.8 秒、主人已确认观感正常、默认开启）；
+  其余流程主要在 x86 Linux 上用模拟环境与 Flask 自测通过，尚未全面真机烧录验证。
 - **显示方向/打包**：`ROTATION`、`FLIP_X/FLIP_Y`、`NIBBLE_ORDER` 基于出厂逻辑推断，真机可能需按上文调整一次；
-  全刷约 30 秒、快刷参考约 6.4 秒（K8902 真机日志约 6.8 秒），最终观感/颜色与其余硬件时序待真机确认。
-- **快刷观感待确认**：A02 Fast v3 驱动已移植并默认关闭，真机日志已验证 `.luac` 加载快刷成功约 6.8 秒；
-  大字版/快刷最终观感与颜色取舍待确认；`FAST_REFRESH=true` 时若朝向与全刷不同可用
+  全刷约 30 秒、快刷参考约 6.4 秒（K8902 真机实测约 6.8 秒），其余硬件时序及图片内容显色待真机确认。
+- **快刷开关与校准**：A02 Fast v3 驱动已移植并**默认开启**（`FAST_REFRESH=true`），真机验证约 6.8 秒、
+  主人已确认水墨信笺观感正常；若朝向与全刷不同可用
   `FAST_ROTATE_180`/`FAST_SWAP_NIBBLES`/`FAST_REVERSE_BYTES` 校准，观感或耗时不符合预期可改回
   `FAST_REFRESH=false` 走全刷；快刷异常会自动回退全刷。
-- **无 OTA / 电量上报**：v0.2.1 不接 `libfota3`、`excloud` 或 EBOOK 平台，也不上报电池电压；升级靠 Luatools 重新烧录脚本。
-  固件保留上游 `libs/exepd_ist7601.lua` 作为参考，并新增 `libs/a02fast_ist7601.lua` 作为可选 A02 Fast v3 快刷。
+- **无 OTA / 电量上报**：v0.2.2 不接 `libfota3`、`excloud` 或 EBOOK 平台，也不上报电池电压；升级靠 Luatools 重新烧录脚本。
+  固件保留上游 `libs/exepd_ist7601.lua` 作为参考，并新增 `libs/a02fast_ist7601.lua` 作为默认 A02 Fast v3 快刷（可配置关闭）。
 - **无漂流瓶后台 / 多用户**：服务端是本地 M1/MVP 子集，没有账号体系、漂流瓶先审后发、举报、限流、消息过期与
   生产级鉴权、HTTPS 终止；投递页链接泄露等同于发信权限，请只在可信网络/自托管环境演示。
 - **电池与 PSM+ 行为**：完全沿用出厂 `gallery.lua` 的侧键、USB 检测、PSM+ 进入/超时与 24 小时维护喂狗逻辑，

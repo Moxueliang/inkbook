@@ -2654,6 +2654,9 @@ def check_firmware_fast_refresh() -> list[str]:
         notes.append("未找到 lua5.3/lua，跳过固件 A02 Fast v3 Lua 模拟测试")
         return notes
     firmware_dir = K8902_DIR / "firmware"
+    config_example = (firmware_dir / "config.lua.example").read_text(encoding="utf-8")
+    if "FAST_REFRESH = true" not in config_example:
+        raise AssertionError("config.lua.example 默认应开启 FAST_REFRESH = true")
     luac = shutil.which("luac5.3") or shutil.which("luac")
     if luac:
         for rel in (
@@ -2677,6 +2680,7 @@ def check_firmware_fast_refresh() -> list[str]:
     scenarios = [
         "driver",
         "fast_on",
+        "fast_default",
         "fast_luac",
         "fast_lua_fallback",
         "fast_fallback",
@@ -2702,7 +2706,7 @@ def check_firmware_fast_refresh() -> list[str]:
         "固件 Lua 模拟：A02 Fast v3 转换（36 种合法原生字节/172800 字节帧/非法帧/方向开关）、"
         "Luatools/luatos-cli .luac 优先与 .lua 回退加载、"
         "清底+A/B 双相刷新时序与 SPI 相位数据、快刷异常自动回退 epd 全刷、"
-        "FAST_REFRESH 开关与旧服务端模式全部通过"
+        "FAST_REFRESH 默认开启/false 关闭开关与旧服务端模式全部通过"
     )
     return notes
 
