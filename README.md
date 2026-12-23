@@ -22,19 +22,19 @@
 
 提醒初心——在信息洪流里，记得自己为什么出发。
 
-<p align="center"><img src="docs/inkbook-self.jpeg" width="360" alt="墨书 InkBook · 给自己"></p>
+<p align="center"><img src="docs/inkbook-self.jpeg" width="100%" alt="墨书 InkBook · 给自己"></p>
 
 ### 给爱人
 
 叮嘱与想念——一句「记得喝水」，就是日常的陪伴。
 
-<p align="center"><img src="docs/inkbook-love.jpeg" width="360" alt="墨书 InkBook · 给爱人"></p>
+<p align="center"><img src="docs/inkbook-love.jpeg" width="100%" alt="墨书 InkBook · 给爱人"></p>
 
 ### 给孩子
 
 异地陪伴——不用给她手机，也能收到爸爸每个月写的信。
 
-<p align="center"><img src="docs/inkbook-child.jpeg" width="360" alt="墨书 InkBook · 给孩子"></p>
+<p align="center"><img src="docs/inkbook-child.jpeg" width="100%" alt="墨书 InkBook · 给孩子"></p>
 
 它不要求回复，不制造红点焦虑；一次只显示一页；漂流瓶等陌生人消息默认关闭。
 
