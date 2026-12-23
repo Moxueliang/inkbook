@@ -61,7 +61,7 @@ k8902/
 ├── firmware/                     # LuatOS Lua 设备端（Luatools 脚本目录）
 │   ├── main.lua                  # 入口：PROJECT/VERSION、fskv、pm 电源模式、require("fromlove")、sys.run()
 │   ├── fromlove.lua              # 业务模块：取信、下载、刷屏、ack、侧键、看门狗、PSM+
-│   ├── config.lua.example        # 配置示例：复制为 config.lua 并填 BASE_URL / DEVICE_TOKEN
+│   ├── config.lua.example        # 配置示例：复制为 config.lua 填 MANIFEST_URL（OSS 直读）或 BASE_URL/DEVICE_TOKEN
 │   ├── libs/
 │   │   └── exepd_ist7601.lua     # 取自 openLuat/LuatOS Air8902 出厂工程（保留原始文件头与来源注释）
 │   └── res/
@@ -72,6 +72,8 @@ k8902/
 │   ├── seed_letters.py           # 导入本机私有「给女儿的信」JSON，分页入队（loop=1，可重复运行）
 │   ├── oss_inbox.py              # 从 OSS 收件箱读取 Flash 笔记（V1 签名，纯标准库）
 │   ├── upload_letters_to_oss.py  # 可选：把 daughter_letters.json 上传到 OSS 收件箱
+│   ├── publish_oss.py            # 本机渲染后发布 outbox/pages + manifest 与 MANIFEST_URL
+│   ├── love_local_daemon.py      # 本机轮询：OSS inbox 同步 → 渲染入队 → 发布 OSS outbox
 │   ├── selftest.py               # 渲染自检 + API 全链路自检；可生成样例
 │   ├── templates/send.html       # /send/<invite_token> 投递页
 │   ├── requirements.txt          # Flask>=3.0、Pillow>=10.0
@@ -90,7 +92,15 @@ k8902/
 
 1. 正常开机、维护唤醒或 PSM+ 侧键唤醒后，`main.lua` 初始化 `fskv` 与常规电源模式并进入 `fromlove.lua`。
 2. 开机 / 维护时执行一次喂狗并启动 24 小时维护定时器；`mobile.flymode(0, false)` 打开 4G。
-3. 正常开机或侧键短按唤醒时：
+3. 正常开机或侧键短按唤醒时（**OSS 直读模式**，即 `config.lua` 的 `MANIFEST_URL` 非空时优先）：
+   - `GET {MANIFEST_URL}`（长期 HTTPS 预签名 URL，**不带 Authorization**）取 `outbox/manifest.json`，
+     要求 `200` 且是合法 JSON；失败或空 manifest 保持当前画面；
+   - 先找 `manifest.inbox` 中第一条 `seq > last_inbox_seq` 的页（`last_inbox_seq` 存在 `fskv`），
+     没有则按 `loop_index % #loop` 从 `manifest.loop` 取循环页；显示成功后分别推进对应 cursor；
+   - 用页里的预签名 `url` 下载 **172800** 字节点阵到 `/ram/love_picture.bin`（不带 Authorization），
+     沿用重试/尺寸校验/全刷逻辑；成功后保存 cursor，**不再 POST ack**；
+   - 没有可显示页、网络失败、点阵大小不对或绘制失败：保持当前画面，只打日志，不推进 cursor。
+4. `MANIFEST_URL` 为空时回退到旧的**自建服务端模式**：
    - `GET {BASE_URL}/api/v1/devices/{imei}/next`，带 `Authorization: Bearer {DEVICE_TOKEN}`；
    - 若返回 `200` 且 JSON 中有 `image_url`：下载 `{BASE_URL}{image_url}` 到 `/ram/love_picture.bin`，
      校验文件大小必须为 **172800** 字节；
@@ -99,10 +109,10 @@ k8902/
      `panel:sleep(epd.SLEEP_DEEP)`；
    - 显示成功后：`POST {BASE_URL}/api/v1/devices/{imei}/messages/{message_id}/ack`；
    - `204`（无新信）、网络失败、图片大小不对或绘制失败：**保持屏幕现有画面**，只打日志，不刷屏。
-4. 首次开机且从未显示过画面（`fskv` 中无 `love_has_image`）时，尝试显示 `res/default_love.bin`
+5. 首次开机且从未显示过画面（`fskv` 中无 `love_has_image`）时，尝试显示 `res/default_love.bin`
    预置默认画面；找不到默认 bin 时跳过并记日志。
-5. 空闲且 USB 未插入时进入 PSM+ 低功耗；插入 USB 保持常规模式，侧键短按仍可取下一封。
-6. 24 小时维护唤醒只喂狗、重置定时器，不主动取信。
+6. 空闲且 USB 未插入时进入 PSM+ 低功耗；插入 USB 保持常规模式，侧键短按仍可取下一封。
+7. 24 小时维护唤醒只喂狗、重置定时器，不主动取信。
 
 设备 ID 使用 `hmeta.devid()`（IMEI）。`fromlove.lua` 在缺少 `config.lua` 或配置不完整时会打印清晰日志并跳过取信，
 仍可正常显示默认画面和进入低功耗，不会崩溃重启。
@@ -112,16 +122,19 @@ k8902/
 ```bash
 cd k8902/firmware
 cp config.lua.example config.lua
-# 编辑 config.lua：BASE_URL、DEVICE_TOKEN
+# 编辑 config.lua：填 MANIFEST_URL（OSS 直读，推荐）或 BASE_URL + DEVICE_TOKEN（旧服务端模式）
 ```
 
 `config.lua` 字段：
 
+- `MANIFEST_URL`：**OSS 直读模式**的 `outbox/manifest.json` 长期 HTTPS 预签名 URL
+  （由 `publish_oss.py --device <imei>` 打印）；非空时优先使用 OSS 直读并忽略 `BASE_URL`/`DEVICE_TOKEN`，
+  留空则回退旧服务端模式。真实 URL 只写在本机 `config.lua`，不要提交；
 - `BASE_URL`：自建服务地址，不要以 `/` 结尾，例如 `http://192.168.1.20:5000` 或 `https://love.example.com`；
 - `DEVICE_TOKEN`：服务端为该设备生成的设备令牌（`python3 app.py --list` 或创建设备时打印）；
 - `REQUEST_TIMEOUT_MS`、`DOWNLOAD_TIMEOUT_MS`、`WAIT_4G_SECONDS`：可选超时参数。
 
-> `config.lua` 包含设备令牌，属于私人配置，已加入 `.gitignore`，请不要提交真实 token。
+> `config.lua` 包含设备令牌/长期预签名 URL，属于私人配置，已加入 `.gitignore`，请不要提交真实值。
 
 ### Luatools 烧录步骤（未真机验证，按出厂流程整理）
 
@@ -292,9 +305,103 @@ Inbox JSON 示例：
   `<prefix>/love/devices/<device_id>/inbox/`，不打印密钥、不提交信件内容；注意每次实际上传会生成新的
   inbox key，重复上传会被同步端视为新对象；OSS 同步统一按 `loop=0` 入队（需要反复浏览的循环队列仍用
   `seed_letters.py` 导入）。
-- **安全建议**：给服务端使用的 OSS AccessKey 请只授予该 bucket 下
-  `flash/love/devices/<device_id>/inbox/` 的只读权限（上传脚本才需要写权限，可用单独的 Key）；
+- **安全建议**：给本机同步/发布脚本使用的 OSS AccessKey 只授予该 bucket 下
+  `flash/love/devices/<device_id>/inbox/` 读取与 `flash/love/devices/<device_id>/outbox/` 写入权限
+  （最小权限，可用单独的 Key）；设备端只保存预签名 URL，**不需要也不应该放 AK/SK**；
   `.env`、密钥与 `data/` 已在 `.gitignore` 中，**绝不要提交进 git**。
+
+### OSS 直读模式（无需公网服务器，推荐）
+
+架构调整后 K8902 不需要公网部署服务端：本机把内容预渲染成 172800 字节点阵并上传到 OSS，
+设备用 `config.lua` 里长期有效的 HTTPS 预签名 `MANIFEST_URL` 直接读取 OSS，无需自建服务端在线：
+
+```text
+本机：seed_letters.py / Flash inbox → 渲染分页 → publish_oss.py → OSS outbox
+设备：GET MANIFEST_URL（预签名，无需 Authorization）→ GET page.url → 刷屏 → 保存本地 cursor
+```
+
+1. 本机把要显示的内容预渲染并发布到 OSS：
+   - `<prefix>/love/devices/<device_id>/outbox/pages/<page_id>.bin`（每页 172800 字节）
+   - `<prefix>/love/devices/<device_id>/outbox/manifest.json`
+2. 设备只保存一个 `MANIFEST_URL`，直接 GET OSS；11 封信发布到 OSS 后，电脑关机设备也能继续翻看。
+3. Flash 手机推来的新笔记仍按原约定写 OSS inbox（Flash 端不用改）；电脑开机时运行
+   `love_local_daemon.py`（或 `--once` 定时调用）把 inbox JSON 同步渲染入队并重新 publish 到 outbox
+   —— 新笔记的渲染仍需要本机跑一下守护进程。
+
+`manifest.json` 结构示例（`url` 均为长期 HTTPS 预签名 URL）：
+
+```json
+{
+  "version": 1,
+  "device_id": "860000000000001",
+  "generated_at": "2026-12-23T04:30:00Z",
+  "loop": [
+    {
+      "id": "msg_xxx",
+      "title": "给子童的信 · 冬天、杂志和周末",
+      "from_label": "爸爸",
+      "page_no": 1,
+      "page_count": 4,
+      "url": "https://<bucket>.<endpoint>/flash/love/devices/860000000000001/outbox/pages/msg_xxx.bin?OSSAccessKeyId=...&Expires=...&Signature=..."
+    }
+  ],
+  "inbox": [
+    {
+      "seq": 1,
+      "id": "msg_yyy",
+      "title": "手机推来的笔记",
+      "from_label": "妈妈",
+      "page_no": 1,
+      "page_count": 2,
+      "url": "https://<bucket>.<endpoint>/flash/love/devices/860000000000001/outbox/pages/msg_yyy.bin?OSSAccessKeyId=...&Expires=...&Signature=..."
+    }
+  ]
+}
+```
+
+- `loop`：`loop=1` / `kind=daughter` 的循环队列，按入队/信件顺序把所有页平铺；设备用
+  `loop_index % #loop` 循环翻页，读完后自动回到第一页。
+- `inbox`：`loop=0` 的普通/note/OSS 来信页，按 `seq` 升序排列。`seq` 是持久化在本地 DB
+  `outbox_seq` 表的单调递增序号（同一多页笔记按页递增），重复发布保持稳定；发布时保留最近
+  30 条普通笔记且最多约 60 页，旧页可从 manifest 裁剪，裁剪后剩余 `seq` 仍保持单调。
+- **发布命令**：
+
+  ```bash
+  cd k8902/server
+  python3 publish_oss.py --device <真机IMEI> --data-dir <数据目录> \
+    [--env-file <.env或oss.env>] [--prefix flash] [--expires-days 3650]
+  ```
+
+  也可写 `--device-id`。脚本读取本地 DB 中 `seed_letters.py` 导入的循环信件与 OSS inbox 同步入队的普通笔记，
+  把 `data/images/<message_id>.bin`（缺失/损坏时自动重新渲染并写回）上传到 outbox/pages/，
+  生成并上传 manifest，最后打印 `MANIFEST_URL=...`（默认 3650 天有效，指向 manifest.json 的
+  HTTPS 预签名 URL）。重复 publish 覆盖同一批 page key 与 manifest，不产生重复对象/inbox 条目，`seq` 稳定。
+  OSS 上传仍使用 V1 header 签名（`oss_put_object`）。
+- **本机轮询守护进程**（不绑定公网端口，不需要 Flask 常驻）：
+
+  ```bash
+  cd k8902/server
+  python3 love_local_daemon.py --device <真机IMEI> --interval 30   # 常驻轮询
+  python3 love_local_daemon.py --device <真机IMEI> --once          # 只跑一轮（cron/测试）
+  ```
+
+  每轮先调用 `oss_inbox.sync_device_inbox()` 同步该设备 inbox 并分页渲染入队，再调用
+  `publish_oss.publish_device()` 发布 outbox；打印每轮同步/发布统计与 `MANIFEST_URL`。
+  同一数据目录同时只允许一个实例（锁文件 `<data-dir>/love_local_daemon.lock`，flock 排他锁）。
+  OSS 未配置、网络失败或单轮异常不会崩溃，会打印错误并在下一轮重试；新笔记进入 inbox 后，
+  下一轮即可在 manifest 中看到，而 `loop` 队列始终保持完整。
+- **固件配置**：把 `publish_oss.py` 打印的 `MANIFEST_URL` 填入本机
+  `k8902/firmware/config.lua` 的 `MANIFEST_URL`（示例见 `config.lua.example`），重新烧录/更新脚本即可。
+  设备选择规则：先找 `inbox` 中第一条 `seq > last_inbox_seq` 的页并显示，成功后把
+  `last_inbox_seq` 存到 fskv；没有未读 inbox 页时用 `loop_index % #loop` 从 `loop` 取页，
+  成功后更新 `loop_index` 回到循环下一张；成功后不再 POST ack。失败不推进 cursor、保持当前画面。
+  `MANIFEST_URL` 留空时保留旧的 `BASE_URL`/`DEVICE_TOKEN` 服务端模式，方便回退与本地测试。
+- **预签名与安全注意**：`presign_get_url()` 使用阿里云 OSS V1 QueryString 签名
+  （`GET\n\n\n<Expires>\n/<bucket>/<key>`，查询参数 `OSSAccessKeyId`/`Expires`/`Signature`），
+  **强制使用 `https://`**（HTTP 预签名在阿里云 OSS 会 403），默认 10 年有效期，可用
+  `--expires-days` 调整。预签名 URL 本身等价于对应对象的临时读取凭证，**不要把真实 URL、AK/SK、
+  `.env` 或 `config.lua` 提交进 git**；泄露后可重新生成/重新 publish 更新 manifest 与 URL。
+  设备端不需要保存 OSS AccessKey；本机脚本建议使用只授予该 bucket 指定前缀读 inbox、写 outbox 的最小权限 Key。
 
 ### curl 发信 / 取信示例
 
@@ -437,6 +544,9 @@ python3 selftest.py --write-samples
 OSS inbox 使用本地 mock OSS HTTP 服务验证了 V1 签名 List/Get/Put、`/next` 自动同步并分页入队、
 重复 sync 去重、新 key 再入队、坏 JSON 跳过、同步失败不阻塞 `/next`，以及 `oss_inbox.py` CLI 与
 `upload_letters_to_oss.py`；
+OSS 直读模式使用 mock OSS 验证了 HTTPS 预签名 URL 签名与有效期、`publish_oss.py` 上传 pages/manifest、
+loop 顺序与 inbox 持久化 seq 单调、重复发布幂等、缺失点阵重新渲染、裁剪 inbox 后 seq 仍单调、
+`love_local_daemon.py --once` 的 sync→publish/单实例锁/OSS 未配置不崩溃；
 `selftest.py` 的 API 全链路仍通过，
 真实启动 Flask 后用 curl 跑通发信（JSON/表单）→ `next` → 下载 172800 字节 → `ack` → `204`；
 Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境跑通「取信→下载→drawIndex4(172800)→ack→空闲」控制流。
@@ -454,7 +564,7 @@ Lua 文件通过 Lua 5.3 `luac -p` 语法检查，并用本地 Lua 模拟环境�
   生产级鉴权、HTTPS 终止；投递页链接泄露等同于发信权限，请只在可信网络/自托管环境演示。
 - **电池与 PSM+ 行为**：完全沿用出厂 `gallery.lua` 的侧键、USB 检测、PSM+ 进入/超时与 24 小时维护喂狗逻辑，
   未针对「每天多封信」做新的续航标定；真实续航、外置看门狗时序待真机确认。
-- **配置方式**：`BASE_URL` 与 `DEVICE_TOKEN` 编译在 `config.lua` 中，修改后需重新烧录脚本；不支持设备端动态配对/配网。
+- **配置方式**：`MANIFEST_URL`（OSS 直读预签名地址）或 `BASE_URL`/`DEVICE_TOKEN` 编译在 `config.lua` 中，修改后需重新烧录脚本；不支持设备端动态配对/配网。
 - **HZFont / 多级色彩**：未确认 K8902 是否支持硬件字库或厂商多级色彩方案；本实现使用 6 色 4-bit 索引位图。
 - 如真机 4G 无法直连本地 HTTP 服务，请把 `BASE_URL` 换成设备可访问的局域网地址或 HTTPS 地址，并确认 SIM 卡流量可用。
 

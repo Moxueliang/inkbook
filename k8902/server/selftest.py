@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import hmac
 import json
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -51,8 +53,10 @@ from oss_inbox import (  # noqa: E402
     OssError,
     inbox_prefix as oss_inbox_prefix,
     load_config as load_oss_config,
+    presign_get_url,
     sync_device_inbox,
 )
+from publish_oss import publish_device  # noqa: E402
 from render import (  # noqa: E402
     BODY_MAX_LINES,
     BODY_MAX_WIDTH,
@@ -1849,6 +1853,704 @@ def check_oss_inbox() -> list[str]:
     return notes
 
 
+def _make_mock_oss_handler(ak, sk, bucket, objects, requests):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):  # noqa: A003
+            return
+
+        def _send(self, status, body=b"", content_type="application/xml"):
+            self.send_response(status)
+            if content_type:
+                self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def _check_auth(self, method, resource, content_type=""):
+            date = self.headers.get("Date", "")
+            to_sign = f"{method}\n\n{content_type}\n{date}\n{resource}"
+            digest = hmac.new(
+                sk.encode("utf-8"), to_sign.encode("utf-8"), hashlib.sha1
+            ).digest()
+            expected = f"OSS {ak}:{base64.b64encode(digest).decode('ascii')}"
+            ok = bool(date) and self.headers.get("Authorization") == expected
+            requests.append(
+                {
+                    "method": method,
+                    "resource": resource,
+                    "auth_ok": ok,
+                    "content_type": content_type,
+                }
+            )
+            if not ok:
+                self._send(403, b"<Error><Code>SignatureDoesNotMatch</Code></Error>")
+            return ok
+
+        def do_GET(self):
+            parsed = urlsplit(self.path)
+            path = unquote(parsed.path)
+            bucket_root = f"/{bucket}"
+            if path in (bucket_root, bucket_root + "/"):
+                if not self._check_auth("GET", f"/{bucket}/"):
+                    return
+                query = parse_qs(parsed.query)
+                prefix = query.get("prefix", [""])[0]
+                items = sorted(
+                    (
+                        (key, meta)
+                        for key, meta in objects.items()
+                        if key.startswith(prefix)
+                    ),
+                    key=lambda pair: (pair[1].get("last_modified", ""), pair[0]),
+                )
+                root = ET.Element("ListBucketResult")
+                for key, meta in items:
+                    contents = ET.SubElement(root, "Contents")
+                    ET.SubElement(contents, "Key").text = key
+                    ET.SubElement(contents, "LastModified").text = meta.get(
+                        "last_modified", ""
+                    )
+                    ET.SubElement(contents, "Size").text = str(len(meta["data"]))
+                ET.SubElement(root, "IsTruncated").text = "false"
+                self._send(200, ET.tostring(root, encoding="utf-8"))
+                return
+            if path.startswith(bucket_root + "/"):
+                key = path[len(bucket_root) + 1 :]
+                if not self._check_auth("GET", f"/{bucket}/{key}"):
+                    return
+                meta = objects.get(key)
+                if meta is None:
+                    self._send(404, b"<Error><Code>NoSuchKey</Code></Error>")
+                    return
+                content_type = (
+                    "application/json"
+                    if key.endswith(".json")
+                    else "application/octet-stream"
+                )
+                self._send(200, meta["data"], content_type)
+                return
+            self._send(404, b"<Error><Code>NotFound</Code></Error>")
+
+        def do_PUT(self):
+            parsed = urlsplit(self.path)
+            path = unquote(parsed.path)
+            bucket_root = f"/{bucket}"
+            if not path.startswith(bucket_root + "/"):
+                self._send(404, b"<Error><Code>NotFound</Code></Error>")
+                return
+            key = path[len(bucket_root) + 1 :]
+            try:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                length = 0
+            data = self.rfile.read(length)
+            content_type = self.headers.get("Content-Type", "")
+            if not self._check_auth("PUT", f"/{bucket}/{key}", content_type):
+                return
+            objects[key] = {
+                "data": data,
+                "last_modified": "2026-12-20T11:00:00.000Z",
+            }
+            self._send(200, b"ok", "text/plain")
+
+    return Handler
+
+
+def _verify_presign(url, config, key):
+    parsed = urlsplit(url)
+    if parsed.scheme != "https":
+        raise AssertionError(f"预签名 URL 不是 https：{url}")
+    query = parse_qs(parsed.query)
+    if query.get("OSSAccessKeyId") != [config["ak"]]:
+        raise AssertionError(f"预签名 URL OSSAccessKeyId 异常：{url}")
+    if "Expires" not in query or "Signature" not in query:
+        raise AssertionError(f"预签名 URL 缺少 Expires/Signature：{url}")
+    expires = int(query["Expires"][0])
+    if expires <= int(time.time()):
+        raise AssertionError(f"预签名 URL 已过期：{expires}")
+    to_sign = f"GET\n\n\n{expires}\n/{config['bucket']}/{key}"
+    expected = base64.b64encode(
+        hmac.new(
+            config["sk"].encode("utf-8"), to_sign.encode("utf-8"), hashlib.sha1
+        ).digest()
+    ).decode("ascii")
+    if query["Signature"][0] != expected:
+        raise AssertionError(f"预签名 URL 签名不匹配：{url}")
+    if not unquote(parsed.path).endswith("/" + key):
+        raise AssertionError(f"预签名 URL key 路径异常：{url}")
+    return expires
+
+
+def check_oss_outbox() -> list[str]:
+    notes: list[str] = []
+    test_ak = "outbox-ak"
+    test_sk = "outbox-sk"
+    test_bucket = "love-outbox-bucket"
+    silent_logger = logging.getLogger("love.selftest.outbox")
+    silent_logger.disabled = True
+    silent_logger.propagate = False
+    with tempfile.TemporaryDirectory(prefix="love-outbox-") as tmp:
+        tmp_path = Path(tmp)
+        app = create_app(tmp)
+        seed = app.config.get("SEED_INFO")
+        if not seed:
+            raise AssertionError("空数据库没有自动生成示例设备与邀请码")
+        device_id = seed["device_id"]
+        token = seed["device_token"]
+        invite = seed["invite_token"]
+        auth = {"Authorization": f"Bearer {token}"}
+        client = app.test_client()
+
+        loop_paragraph = (
+            "子童，你好！这是用于测试 OSS 直读发布页的循环信件内容，"
+            "爸爸想告诉你，无论你在哪里，爸爸都会陪着你。"
+            "记得好好吃饭，记得早点睡觉，记得抬头看看天上的云。"
+            "生活里会有很多有趣的小事，也会有让你难过的时候，"
+            "这些都可以慢慢讲给爸爸听。"
+        )
+        loop_text = "\n\n".join([loop_paragraph] * 6) + "\n\n爱你的爸爸"
+        loop_letters = [
+            {
+                "order": 1,
+                "title": "测试信 · 循环第一封",
+                "from_label": "爸爸",
+                "text": loop_text,
+            },
+            {
+                "order": 2,
+                "title": "测试信 · 循环第二封",
+                "from_label": "爸爸",
+                "text": loop_text,
+            },
+        ]
+        letters_json = tmp_path / "loop_letters.json"
+        letters_json.write_text(
+            json.dumps(loop_letters, ensure_ascii=False), encoding="utf-8"
+        )
+        seed_env = _seed_subprocess_env()
+        seed_resp = subprocess.run(
+            [
+                sys.executable,
+                str(SERVER_DIR / "seed_letters.py"),
+                "--json",
+                str(letters_json),
+                "--device",
+                device_id,
+                "--name",
+                "测试工牌",
+                "--label",
+                "爸爸",
+                "--data-dir",
+                tmp,
+            ],
+            capture_output=True,
+            text=True,
+            env=seed_env,
+            timeout=120,
+        )
+        if seed_resp.returncode != 0:
+            raise AssertionError(
+                f"outbox 测试 seed 失败：{seed_resp.stderr}\n{seed_resp.stdout}"
+            )
+
+        long_note_text = "\n\n".join(
+            [
+                "爸爸在手机上记下一条普通长笔记，希望它能通过 OSS 直读模式尽快显示出来。",
+                "这条笔记会先由本机守护进程从 OSS inbox 同步入队，再渲染成多屏点阵页面，"
+                "发布到 OSS outbox 的 manifest 里。",
+                "设备只要拿着 outbox 的长期预签名 MANIFEST_URL，就可以自己读取 manifest "
+                "并下载对应页面的预签名 URL，不需要公网服务器。",
+                "普通笔记使用单调递增的 seq 编号，设备记录 last_inbox_seq 后就不会重复显示；"
+                "没有新的普通笔记时，设备继续循环翻看女儿的信。",
+                "每次发布都会保留最近一段时间内的普通笔记历史，旧的页可以从 manifest 中裁剪掉，"
+                "同时保持 seq 依然单调递增。",
+                "这条测试笔记还会检查第一页、第二页的标题、落款和页码字段是否完整。",
+            ]
+        )
+        resp = client.post(
+            f"/api/v1/invites/{invite}/messages",
+            json={
+                "text": long_note_text,
+                "from_label": "妈妈",
+                "title": "本地长笔记",
+                "kind": "note",
+            },
+        )
+        assert resp.status_code == 201, resp.get_json()
+        long_note = resp.get_json()
+        if long_note["page_count"] < 2:
+            raise AssertionError(f"outbox 长笔记应分页为多页：{long_note}")
+        resp = client.post(
+            f"/api/v1/invites/{invite}/messages",
+            json={
+                "text": "普通短笔记",
+                "from_label": "妈妈",
+                "title": "本地短笔记",
+                "kind": "note",
+            },
+        )
+        assert resp.status_code == 201, resp.get_json()
+        short_note = resp.get_json()
+
+        db_path = tmp_path / "love.sqlite3"
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        loop_rows = conn.execute(
+            "SELECT id, title, from_label, page_no, page_count FROM messages "
+            "WHERE device_id = ? AND loop = 1 ORDER BY created_at, rowid",
+            (device_id,),
+        ).fetchall()
+        inbox_rows = conn.execute(
+            "SELECT id, title, from_label, page_no, page_count FROM messages "
+            "WHERE device_id = ? AND loop = 0 ORDER BY created_at, rowid",
+            (device_id,),
+        ).fetchall()
+        conn.close()
+        if len(loop_rows) < 4:
+            raise AssertionError(f"outbox 测试循环信件页数过少：{len(loop_rows)}")
+        if len(inbox_rows) != long_note["page_count"] + 1:
+            raise AssertionError(f"outbox 普通来信页数异常：{len(inbox_rows)}")
+
+        objects: dict[str, dict] = {}
+        requests: list[dict] = []
+        handler = _make_mock_oss_handler(
+            test_ak, test_sk, test_bucket, objects, requests
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            os.environ["LOVE_OSS_ACCESS_KEY_ID"] = test_ak
+            os.environ["LOVE_OSS_ACCESS_KEY_SECRET"] = test_sk
+            os.environ["LOVE_OSS_BUCKET"] = test_bucket
+            os.environ["LOVE_OSS_ENDPOINT"] = f"http://127.0.0.1:{port}"
+            os.environ["LOVE_OSS_PREFIX"] = "flash"
+            config = load_oss_config()
+            if not config.get("configured"):
+                raise AssertionError(f"outbox 测试 OSS 配置未生效：{config.get('missing')}")
+
+            # presign_get_url：HTTPS、Expires、Signature、虚拟主机风格
+            now = int(time.time())
+            manifest_key = f"flash/love/devices/{device_id}/outbox/manifest.json"
+            presigned = presign_get_url(config, manifest_key, 3600)
+            expires = _verify_presign(presigned, config, manifest_key)
+            if not (now + 3590 <= expires <= now + 3620):
+                raise AssertionError(f"预签名 URL Expires 异常：{expires}")
+            default_presigned = presign_get_url(config, "a b/test.json")
+            default_expires = _verify_presign(
+                default_presigned, config, "a b/test.json"
+            )
+            if default_expires < now + 3650 * 86400 - 3600:
+                raise AssertionError(f"默认预签名有效期不足 10 年：{default_expires}")
+            if " " in default_presigned:
+                raise AssertionError("预签名 URL 未正确编码空格")
+            vhost_config = dict(
+                config,
+                endpoint="https://oss-cn-beijing.aliyuncs.com",
+                path_style=False,
+                bucket="example-bucket",
+            )
+            vhost_url = presign_get_url(vhost_config, "flash/x.json", 60)
+            if not vhost_url.startswith(
+                "https://example-bucket.oss-cn-beijing.aliyuncs.com/"
+            ):
+                raise AssertionError(f"虚拟主机风格预签名 URL 异常：{vhost_url}")
+            _verify_presign(vhost_url, vhost_config, "flash/x.json")
+            try:
+                presign_get_url(config, manifest_key, 0)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("expires_seconds<=0 未被拒绝")
+
+            # publish：pages + manifest + 预签名 URL
+            published = publish_device(tmp, device_id, config=config, expires_days=3650)
+            if manifest_key not in objects:
+                raise AssertionError("publish 未上传 manifest.json")
+            manifest = json.loads(objects[manifest_key]["data"].decode("utf-8"))
+            if published["manifest"] != manifest:
+                raise AssertionError("publish 返回的 manifest 与 OSS 内容不一致")
+            if not (
+                manifest["version"] == 1
+                and manifest["device_id"] == device_id
+                and isinstance(manifest["generated_at"], str)
+                and manifest["generated_at"]
+            ):
+                raise AssertionError(f"manifest 基础字段异常：{manifest}")
+            if [item["id"] for item in manifest["loop"]] != [
+                row["id"] for row in loop_rows
+            ]:
+                raise AssertionError("manifest.loop 顺序或内容异常")
+            if [item["id"] for item in manifest["inbox"]] != [
+                row["id"] for row in inbox_rows
+            ]:
+                raise AssertionError("manifest.inbox 顺序或内容异常")
+            if published["loop_pages"] != len(loop_rows) or published["inbox_pages"] != len(
+                inbox_rows
+            ):
+                raise AssertionError(f"publish 统计异常：{published}")
+            if published["pages_uploaded"] != len(loop_rows) + len(inbox_rows):
+                raise AssertionError("publish 上传 pages 数量异常")
+            if not published["manifest_url"].startswith("https://"):
+                raise AssertionError("manifest_url 不是 HTTPS")
+            manifest_expires = _verify_presign(
+                published["manifest_url"], config, manifest_key
+            )
+            if manifest_expires < now + 3650 * 86400 - 3600:
+                raise AssertionError("manifest_url 有效期不足")
+            for item, row in zip(manifest["loop"], loop_rows):
+                if not (
+                    item["title"] == row["title"]
+                    and item["from_label"] == row["from_label"]
+                    and item["page_no"] == row["page_no"]
+                    and item["page_count"] == row["page_count"]
+                ):
+                    raise AssertionError(f"loop page 字段异常：{item} vs {dict(row)}")
+                page_key = f"flash/love/devices/{device_id}/outbox/pages/{item['id']}.bin"
+                _verify_presign(item["url"], config, page_key)
+                if page_key not in objects:
+                    raise AssertionError(f"缺少 outbox page：{page_key}")
+                validate_frame(objects[page_key]["data"])
+            seqs = [item["seq"] for item in manifest["inbox"]]
+            if (
+                len(set(seqs)) != len(seqs)
+                or seqs != sorted(seqs)
+                or any(seq <= 0 for seq in seqs)
+            ):
+                raise AssertionError(f"inbox seq 不符合单调递增：{seqs}")
+            for item, row in zip(manifest["inbox"], inbox_rows):
+                if not (
+                    isinstance(item["seq"], int)
+                    and item["title"] == row["title"]
+                    and item["from_label"] == row["from_label"]
+                    and item["page_no"] == row["page_no"]
+                    and item["page_count"] == row["page_count"]
+                ):
+                    raise AssertionError(f"inbox page 字段异常：{item} vs {dict(row)}")
+                page_key = f"flash/love/devices/{device_id}/outbox/pages/{item['id']}.bin"
+                _verify_presign(item["url"], config, page_key)
+                if page_key not in objects:
+                    raise AssertionError(f"缺少 outbox page：{page_key}")
+                validate_frame(objects[page_key]["data"])
+            if not requests or not all(req["auth_ok"] for req in requests):
+                raise AssertionError("publish PUT V1 签名校验未通过")
+
+            # 重复 publish 幂等：对象 key、manifest 结构、inbox seq 均稳定
+            keys_before = set(objects)
+            seq_before = {item["id"]: item["seq"] for item in manifest["inbox"]}
+            published2 = publish_device(tmp, device_id, config=config, expires_days=3650)
+            manifest2 = json.loads(objects[manifest_key]["data"].decode("utf-8"))
+            if set(objects) != keys_before:
+                raise AssertionError("重复 publish 产生了多余对象 key")
+            if [item["id"] for item in manifest2["loop"]] != [
+                item["id"] for item in manifest["loop"]
+            ]:
+                raise AssertionError("重复 publish 后 loop 顺序变化")
+            if {item["id"]: item["seq"] for item in manifest2["inbox"]} != seq_before:
+                raise AssertionError("重复 publish 后 inbox seq 不稳定")
+            if published2["pages_uploaded"] != published["pages_uploaded"]:
+                raise AssertionError("重复 publish 上传数量变化")
+
+            # 点阵缺失时自动重新渲染并写回
+            missing_ids = [loop_rows[0]["id"], inbox_rows[0]["id"]]
+            for message_id in missing_ids:
+                (Path(tmp) / "images" / f"{message_id}.bin").unlink()
+            publish_device(
+                tmp, device_id, config=config, expires_days=3650, logger=silent_logger
+            )
+            for message_id in missing_ids:
+                bin_path = Path(tmp) / "images" / f"{message_id}.bin"
+                if not bin_path.is_file() or bin_path.stat().st_size != FRAME_BYTES:
+                    raise AssertionError(f"缺失点阵未重新渲染写回：{bin_path}")
+                page_key = f"flash/love/devices/{device_id}/outbox/pages/{message_id}.bin"
+                if page_key not in objects or len(objects[page_key]["data"]) != FRAME_BYTES:
+                    raise AssertionError(f"重新渲染的页面未上传：{page_key}")
+                validate_frame(objects[page_key]["data"])
+
+            # inbox 历史裁剪：保留最近 30 条/60 页，seq 仍单调，loop 仍完整
+            for index in range(29):
+                resp = client.post(
+                    f"/api/v1/invites/{invite}/messages",
+                    json={
+                        "text": f"批量短笔记 {index}",
+                        "title": f"批量笔记 {index}",
+                        "from_label": "妈妈",
+                        "kind": "note",
+                    },
+                )
+                assert resp.status_code == 201, resp.get_json()
+            trimmed = publish_device(tmp, device_id, config=config, expires_days=3650)
+            manifest3 = json.loads(objects[manifest_key]["data"].decode("utf-8"))
+            if len(manifest3["inbox"]) != 30:
+                raise AssertionError(
+                    f"inbox 裁剪后应保留 30 条普通笔记：{len(manifest3['inbox'])}"
+                )
+            if trimmed["inbox_trimmed_pages"] != 2:
+                raise AssertionError(
+                    f"inbox 裁剪页数异常：{trimmed['inbox_trimmed_pages']}"
+                )
+            if len(manifest3["loop"]) != len(loop_rows):
+                raise AssertionError("裁剪 inbox 不应影响 loop 队列")
+            seqs3 = [item["seq"] for item in manifest3["inbox"]]
+            if seqs3 != sorted(seqs3) or len(set(seqs3)) != len(seqs3):
+                raise AssertionError("裁剪后 inbox seq 不单调")
+            titles3 = [item["title"] for item in manifest3["inbox"]]
+            if "本地长笔记" in titles3 or "本地短笔记" not in titles3:
+                raise AssertionError("inbox 裁剪未保留最近 30 条普通笔记")
+            max_seq_before = max(seqs3)
+            resp = client.post(
+                f"/api/v1/invites/{invite}/messages",
+                json={
+                    "text": "裁剪后新笔记",
+                    "title": "裁剪后新笔记",
+                    "from_label": "妈妈",
+                    "kind": "note",
+                },
+            )
+            assert resp.status_code == 201
+            trimmed2 = publish_device(tmp, device_id, config=config, expires_days=3650)
+            manifest4 = json.loads(objects[manifest_key]["data"].decode("utf-8"))
+            seqs4 = [item["seq"] for item in manifest4["inbox"]]
+            if len(seqs4) != 30 or seqs4 != sorted(seqs4):
+                raise AssertionError("裁剪后新增笔记导致 inbox 异常")
+            if max(seqs4) <= max_seq_before:
+                raise AssertionError("裁剪后新增笔记 seq 未保持递增")
+            if "裁剪后新笔记" not in [item["title"] for item in manifest4["inbox"]]:
+                raise AssertionError("裁剪后新笔记未进入 manifest")
+            if trimmed2["pages_uploaded"] < 30:
+                raise AssertionError("裁剪后 publish 未上传保留页面")
+
+            # 守护进程 --once：mock inbox -> sync -> publish -> manifest
+            daemon_dir = tmp_path / "daemon-data"
+            daemon_dir.mkdir()
+            app2 = create_app(str(daemon_dir))
+            seed2 = app2.config.get("SEED_INFO")
+            if not seed2:
+                raise AssertionError("daemon 数据目录没有示例设备")
+            device2 = seed2["device_id"]
+            seed2_resp = subprocess.run(
+                [
+                    sys.executable,
+                    str(SERVER_DIR / "seed_letters.py"),
+                    "--json",
+                    str(letters_json),
+                    "--device",
+                    device2,
+                    "--name",
+                    "守护测试工牌",
+                    "--label",
+                    "爸爸",
+                    "--data-dir",
+                    str(daemon_dir),
+                ],
+                capture_output=True,
+                text=True,
+                env=seed_env,
+                timeout=120,
+            )
+            if seed2_resp.returncode != 0:
+                raise AssertionError(
+                    f"daemon seed 失败：{seed2_resp.stderr}\n{seed2_resp.stdout}"
+                )
+            conn = sqlite3.connect(str(daemon_dir / "love.sqlite3"))
+            loop_pages2 = conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE device_id = ? AND loop = 1",
+                (device2,),
+            ).fetchone()[0]
+            conn.close()
+            objects.clear()
+            requests.clear()
+            daemon_inbox_prefix = f"flash/love/devices/{device2}/inbox/"
+            daemon_note_text = "\n\n".join(
+                [
+                    "守护进程测试笔记：Flash 把这条笔记放进 OSS inbox，"
+                    "本机守护进程会调用 sync_device_inbox 把它渲染入队。",
+                    "随后守护进程发布 outbox，manifest 里会同时包含这条普通笔记和循环信件。",
+                    "设备从 OSS 直读 manifest 时，会先按 seq 显示这条笔记，再继续翻循环信件。",
+                    "这条笔记需要足够长，以便验证多页分页也会进入 manifest 的 inbox 数组。",
+                    "所有页面的 URL 都是长期 HTTPS 预签名地址，设备不需要保存 AccessKey。",
+                    "测试完成后再次运行守护进程，应看到 imported=0 且 manifest 的 seq 保持稳定。",
+                    "如果这条笔记太长，设备会在每次短按侧键时依次显示下一页，"
+                    "因为每一页都有同一条笔记内递增的 seq。",
+                    "守护进程每轮也会打印 sync/publish 统计，"
+                    "方便在本机日志里确认有没有新内容被渲染和发布。",
+                ]
+            )
+            objects[daemon_inbox_prefix + "1797940001000-daemon.json"] = {
+                "data": json.dumps(
+                    {
+                        "id": "daemon-note",
+                        "device": device2,
+                        "title": "守护进程笔记",
+                        "from_label": "爸爸",
+                        "text": daemon_note_text,
+                        "kind": "note",
+                        "created": 1797940001000,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+                "last_modified": "2026-12-20T12:00:00.000Z",
+            }
+            daemon_env = _seed_subprocess_env()
+            daemon_cmd = [
+                sys.executable,
+                str(SERVER_DIR / "love_local_daemon.py"),
+                "--once",
+                "--device",
+                device2,
+                "--data-dir",
+                str(daemon_dir),
+                "--prefix",
+                "flash",
+                "--expires-days",
+                "3650",
+            ]
+            # 锁文件测试：父进程持锁时第二个实例必须退出
+            lock_path = daemon_dir / "love_local_daemon.lock"
+            lock_handle = open(lock_path, "a+", encoding="utf-8")
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                locked = subprocess.run(
+                    daemon_cmd,
+                    capture_output=True,
+                    text=True,
+                    env=daemon_env,
+                    timeout=60,
+                )
+            finally:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+                lock_handle.close()
+            if locked.returncode == 0 or "已有" not in locked.stderr:
+                raise AssertionError(
+                    f"daemon 单实例锁未生效：rc={locked.returncode} "
+                    f"stderr={locked.stderr}"
+                )
+
+            daemon_run = subprocess.run(
+                daemon_cmd,
+                capture_output=True,
+                text=True,
+                env=daemon_env,
+                timeout=120,
+            )
+            if daemon_run.returncode != 0:
+                raise AssertionError(
+                    f"love_local_daemon.py --once 失败：{daemon_run.stderr}\n{daemon_run.stdout}"
+                )
+            if not (
+                "OSS inbox:" in daemon_run.stdout
+                and "OSS outbox:" in daemon_run.stdout
+                and "MANIFEST_URL=https://" in daemon_run.stdout
+            ):
+                raise AssertionError(f"daemon 输出异常：{daemon_run.stdout}")
+            daemon_manifest_key = f"flash/love/devices/{device2}/outbox/manifest.json"
+            if daemon_manifest_key not in objects:
+                raise AssertionError("daemon 未上传 outbox manifest")
+            daemon_manifest = json.loads(
+                objects[daemon_manifest_key]["data"].decode("utf-8")
+            )
+            conn = sqlite3.connect(str(daemon_dir / "love.sqlite3"))
+            conn.row_factory = sqlite3.Row
+            daemon_inbox_rows = conn.execute(
+                "SELECT id, title, page_no, page_count FROM messages "
+                "WHERE device_id = ? AND loop = 0 ORDER BY created_at, rowid",
+                (device2,),
+            ).fetchall()
+            conn.close()
+            if len(daemon_manifest["loop"]) != loop_pages2:
+                raise AssertionError(
+                    f"daemon manifest loop 页数异常：{len(daemon_manifest['loop'])} vs {loop_pages2}"
+                )
+            if len(daemon_manifest["inbox"]) != len(daemon_inbox_rows) or not daemon_inbox_rows:
+                raise AssertionError("daemon manifest 未包含新同步的笔记页")
+            if len(daemon_inbox_rows) < 2:
+                raise AssertionError(
+                    f"daemon 测试笔记应分页为多页：{len(daemon_inbox_rows)}"
+                )
+            for item, row in zip(daemon_manifest["inbox"], daemon_inbox_rows):
+                if item["id"] != row["id"] or item["title"] != "守护进程笔记":
+                    raise AssertionError("daemon manifest inbox 页字段异常")
+                page_key = f"flash/love/devices/{device2}/outbox/pages/{item['id']}.bin"
+                _verify_presign(item["url"], config, page_key)
+                if page_key not in objects:
+                    raise AssertionError(f"daemon 未上传 outbox page：{page_key}")
+                validate_frame(objects[page_key]["data"])
+            manifest_url_line = next(
+                line
+                for line in daemon_run.stdout.splitlines()
+                if line.startswith("MANIFEST_URL=")
+            )
+            daemon_manifest_url = manifest_url_line.split("=", 1)[1]
+            _verify_presign(daemon_manifest_url, config, daemon_manifest_key)
+            seq_before2 = {
+                item["id"]: item["seq"] for item in daemon_manifest["inbox"]
+            }
+            keys_before2 = set(objects)
+            daemon_run2 = subprocess.run(
+                daemon_cmd,
+                capture_output=True,
+                text=True,
+                env=daemon_env,
+                timeout=120,
+            )
+            if daemon_run2.returncode != 0:
+                raise AssertionError(
+                    f"love_local_daemon.py 第二次 --once 失败：{daemon_run2.stderr}"
+                )
+            if "imported=0" not in daemon_run2.stdout:
+                raise AssertionError(f"daemon 重跑未去重：{daemon_run2.stdout}")
+            daemon_manifest2 = json.loads(
+                objects[daemon_manifest_key]["data"].decode("utf-8")
+            )
+            if {item["id"]: item["seq"] for item in daemon_manifest2["inbox"]} != seq_before2:
+                raise AssertionError("daemon 重跑后 manifest seq 变化")
+            if set(objects) != keys_before2:
+                raise AssertionError("daemon 重跑产生了多余对象")
+
+            # OSS 未配置时 daemon --once 明确报错但不崩溃
+            no_oss_env = {
+                key: value
+                for key, value in _seed_subprocess_env().items()
+                if not key.startswith(("LOVE_OSS_", "FLASH_OSS_"))
+            }
+            no_oss_env["LOVE_OSS_ENV_FILE"] = str(tmp_path / "missing.env")
+            no_oss = subprocess.run(
+                [
+                    sys.executable,
+                    str(SERVER_DIR / "love_local_daemon.py"),
+                    "--once",
+                    "--device",
+                    device2,
+                    "--data-dir",
+                    str(daemon_dir),
+                ],
+                capture_output=True,
+                text=True,
+                env=no_oss_env,
+                timeout=60,
+            )
+            if no_oss.returncode == 0 or "OSS 未配置" not in no_oss.stderr:
+                raise AssertionError(
+                    f"daemon OSS 未配置时行为异常：rc={no_oss.returncode} "
+                    f"stderr={no_oss.stderr}"
+                )
+            if "Traceback" in no_oss.stderr:
+                raise AssertionError("daemon OSS 未配置时出现未捕获异常")
+
+            notes.append(
+                "OSS 直读：预签名 HTTPS URL 签名/有效期、publish outbox pages+manifest、"
+                "loop 顺序与 inbox seq 单调、重复发布幂等、缺失点阵重渲染、"
+                "inbox 裁剪后 seq 保持单调且 loop 保留、love_local_daemon --once "
+                "（sync→publish、单实例锁、未配置不崩溃）全部通过"
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+    return notes
+
+
 def _resolve_shell_base(arg_value: str | None) -> Path | None:
     if arg_value:
         return Path(arg_value).expanduser()
@@ -1883,6 +2585,7 @@ def main(argv: list[str] | None = None) -> int:
             api_notes = check_api()
             long_notes = check_long_and_loop()
             oss_notes = check_oss_inbox()
+            outbox_notes = check_oss_outbox()
     except (
         AssertionError,
         RenderError,
@@ -1902,6 +2605,8 @@ def main(argv: list[str] | None = None) -> int:
     for line in long_notes:
         print(f"  - {line}")
     for line in oss_notes:
+        print(f"  - {line}")
+    for line in outbox_notes:
         print(f"  - {line}")
     print(
         f"全部通过：帧大小 {FRAME_BYTES} 字节；缓冲区 {BUFFER_WIDTH}×{BUFFER_HEIGHT}；"

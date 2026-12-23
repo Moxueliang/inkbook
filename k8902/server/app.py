@@ -171,6 +171,15 @@ def init_db(data_dir: Path) -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_oss_imports_device
                 ON oss_imports(device_id);
+            CREATE TABLE IF NOT EXISTS outbox_seq (
+                device_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                page_no INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                PRIMARY KEY (device_id, message_id, page_no)
+            );
+            CREATE INDEX IF NOT EXISTS idx_outbox_seq_device_seq
+                ON outbox_seq(device_id, seq);
             """
         )
         # 兼容旧库：按 PRAGMA table_info 检查缺失列后逐列 ALTER TABLE。

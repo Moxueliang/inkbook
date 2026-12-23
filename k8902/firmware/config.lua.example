@@ -1,14 +1,25 @@
 -- 来自爱的信 · K8902 固件配置示例。
--- 使用方法：复制本文件为同目录下的 config.lua，再按你的自建服务地址与设备令牌修改。
+-- 使用方法：复制本文件为同目录下的 config.lua，再按说明填写配置。
+-- 支持两种模式：
+--   1) OSS 直读模式（推荐）：填 MANIFEST_URL（publish_oss.py 输出的长期 HTTPS 预签名 URL），
+--      设备直接读取 OSS outbox 的 manifest 与点阵页面，不需要公网服务器；
+--   2) 自建服务端模式（回退/调试）：MANIFEST_URL 留空，填 BASE_URL 与 DEVICE_TOKEN。
 -- config.lua 含设备令牌，属于私人配置；如果要公开仓库，请不要提交真实的 config.lua。
 return {
+    -- OSS 直读模式：填 outbox/manifest.json 的长期 HTTPS 预签名 URL；填了就优先直读 OSS。
+    -- 由本机 `python3 publish_oss.py --device <imei>` 打印 MANIFEST_URL，只写进本机 config.lua，
+    -- 不要提交到 git；预签名 URL 自带 AccessKeyId/Expires/Signature，设备下载时不带 Authorization。
+    MANIFEST_URL = "",
+
     -- 自建服务地址，不要以 / 结尾。本地调试可用局域网 IP，例如：
     --   http://192.168.1.20:5000
     -- 正式部署建议使用 HTTPS 域名。
+    -- （仅在 MANIFEST_URL 为空、使用旧服务端模式时需要）
     BASE_URL = "http://127.0.0.1:5000",
 
     -- 服务端为该设备生成的 token（python3 app.py --list 或创建设备时可看到）。
     -- 请求会带 Authorization: Bearer <DEVICE_TOKEN>。
+    -- （仅在 MANIFEST_URL 为空、使用旧服务端模式时需要）
     DEVICE_TOKEN = "replace-with-device-token-from-server",
 
     -- 可选：网络与下载超时（毫秒）及等待 4G 的秒数。

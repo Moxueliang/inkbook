@@ -41,7 +41,9 @@ LOGGER = logging.getLogger("love.oss")
 
 DEFAULT_PREFIX = "flash"
 DEFAULT_TIMEOUT = 10.0
+DEFAULT_PRESIGN_SECONDS = 3650 * 24 * 60 * 60  # 10 年
 DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+PAGE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
 ENV_LOVE = {
     "ak": "LOVE_OSS_ACCESS_KEY_ID",
@@ -210,6 +212,23 @@ def inbox_prefix(config: dict, device_id: str) -> str:
     return f"{prefix}/love/devices/{device_id}/inbox/"
 
 
+def outbox_prefix(config: dict, device_id: str) -> str:
+    if not DEVICE_ID_RE.match(device_id):
+        raise ValueError("device_id 只能包含字母、数字、下划线、点和短横线（1–64 位）。")
+    prefix = (config.get("prefix") or DEFAULT_PREFIX).strip().strip("/")
+    return f"{prefix}/love/devices/{device_id}/outbox/"
+
+
+def outbox_manifest_key(config: dict, device_id: str) -> str:
+    return outbox_prefix(config, device_id) + "manifest.json"
+
+
+def outbox_page_key(config: dict, device_id: str, page_id: str) -> str:
+    if not PAGE_ID_RE.match(page_id):
+        raise ValueError("page_id 只能包含字母、数字、下划线、点和短横线（1–128 位）。")
+    return outbox_prefix(config, device_id) + f"pages/{page_id}.bin"
+
+
 def _url_parts(config: dict) -> tuple[str, str, str, bool]:
     raw = (config.get("endpoint") or "").strip().rstrip("/")
     if not raw:
@@ -263,6 +282,51 @@ def _sign(secret: str, to_sign: str) -> str:
         secret.encode("utf-8"), to_sign.encode("utf-8"), hashlib.sha1
     ).digest()
     return base64.b64encode(digest).decode("ascii")
+
+
+def presign_get_url(
+    config: dict, key: str, expires_seconds: int = DEFAULT_PRESIGN_SECONDS
+) -> str:
+    """生成阿里云 OSS V1 QueryString 预签名 GET URL（强制 https）。
+
+    签名串：GET\\n\\n\\n<Expires>\\n/<bucket>/<key>
+    """
+    if not config.get("ak") or not config.get("sk"):
+        raise OssConfigError(
+            "缺少 OSS AccessKey（LOVE_OSS_ACCESS_KEY_ID / LOVE_OSS_ACCESS_KEY_SECRET）。"
+        )
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError("key 不能为空。")
+    key = key.lstrip("/")
+    try:
+        expires_delta = int(expires_seconds)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("expires_seconds 必须是正整数秒数。") from exc
+    if expires_delta <= 0:
+        raise ValueError("expires_seconds 必须大于 0。")
+
+    _scheme, host, bucket, path_style = _url_parts(config)
+    # 阿里云 OSS HTTP 预签名会返回 403，预签名 URL 一律使用 HTTPS。
+    scheme = "https"
+    if path_style:
+        base = f"{scheme}://{host}/{quote(bucket, safe='')}"
+    elif host.split(".")[0].lower() == bucket.lower():
+        base = f"{scheme}://{host}"
+    else:
+        base = f"{scheme}://{bucket}.{host}"
+    expires = int(time.time()) + expires_delta
+    to_sign = f"GET\n\n\n{expires}\n/{bucket}/{key}"
+    signature = _sign(config["sk"], to_sign)
+    query = urlencode(
+        {
+            "OSSAccessKeyId": config["ak"],
+            "Expires": str(expires),
+            "Signature": signature,
+        },
+        quote_via=quote,
+        safe="",
+    )
+    return f"{base}/{quote(key, safe='/')}?{query}"
 
 
 def _request(

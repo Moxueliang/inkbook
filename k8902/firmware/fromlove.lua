@@ -2,7 +2,12 @@
 --
 -- 底层屏幕初始化、绘制、全刷、深度睡眠、PSM+、侧键与看门狗逻辑沿用
 -- openLuat/LuatOS module/Air8902/factory 的 gallery.lua；只把「EBOOK 平台取图」
--- 替换成「来自爱的信」自建服务：
+-- 替换成「来自爱的信」两种取图方式：
+-- 1) OSS 直读模式（config.lua 填 MANIFEST_URL 时优先）：
+--   GET  {MANIFEST_URL}（长期 HTTPS 预签名 URL，不带 Authorization）
+--   GET  {page.url}     -> /ram/love_picture.bin（预签名 URL）
+--   本地 fskv 记录 last_inbox_seq 与 loop_index，不 POST ack。
+-- 2) 自建服务端模式（MANIFEST_URL 为空时回退）：
 --   GET  {BASE_URL}/api/v1/devices/{imei}/next
 --   GET  {BASE_URL}{image_url}              -> /ram/love_picture.bin
 --   POST {BASE_URL}/api/v1/devices/{imei}/messages/{message_id}/ack
@@ -23,6 +28,8 @@ local DEFAULT_PICTURES = {
     "/ram/default_love.bin",
 }
 local DISPLAYED_KEY = "love_has_image"
+local OSS_INBOX_SEQ_KEY = "love_oss_last_seq"
+local OSS_LOOP_INDEX_KEY = "love_oss_loop_index"
 local PANEL_POWER = 22
 local PANEL_SIGNALS = {8, 9, 10, 11, 2, 1}
 local WATCHDOG_PIN = 24
@@ -48,11 +55,22 @@ end
 local config = load_config()
 local BASE_URL = type(config.BASE_URL) == "string" and config.BASE_URL:gsub("/+$", "") or ""
 local DEVICE_TOKEN = type(config.DEVICE_TOKEN) == "string" and config.DEVICE_TOKEN or ""
+local RAW_MANIFEST_URL = type(config.MANIFEST_URL) == "string" and config.MANIFEST_URL or ""
+local MANIFEST_URL = RAW_MANIFEST_URL:match("^%s*(.-)%s*$") or ""
+local OSS_MODE = MANIFEST_URL ~= ""
 local REQUEST_TIMEOUT_MS = tonumber(config.REQUEST_TIMEOUT_MS) or 15000
 local DOWNLOAD_TIMEOUT_MS = tonumber(config.DOWNLOAD_TIMEOUT_MS) or 30000
 local WAIT_4G_SECONDS = tonumber(config.WAIT_4G_SECONDS) or 30
 
 local function config_ready()
+    if OSS_MODE then
+        if MANIFEST_URL:find("[%c%s]")
+            or not MANIFEST_URL:match("^https://[^/%s]+/[^%s]+") then
+            log.warn(TAG, "MANIFEST_URL 格式不对，应为 https:// 开头的 OSS 预签名 URL")
+            return false
+        end
+        return true
+    end
     if BASE_URL == "" or DEVICE_TOKEN == "" then
         log.warn(TAG, "配置不完整：请在 config.lua 填写 BASE_URL 和 DEVICE_TOKEN")
         return false
@@ -199,8 +217,9 @@ local function ack_message(imei, message_id, shown_ms)
     end
 end
 
-local function download_frame(url)
-    local headers = auth_headers()
+local function download_frame(url, with_auth)
+    local headers = {}
+    if with_auth then headers = auth_headers() end
     local code
     for attempt = 1, 2 do
         local called, result = pcall(function()
@@ -226,8 +245,127 @@ local function download_frame(url)
     return frame
 end
 
+local function fskv_get_number(key, default_value)
+    local ok, value = pcall(fskv.get, key)
+    if not ok or value == nil then return default_value end
+    local number = tonumber(value)
+    if number == nil then return default_value end
+    return number
+end
+
+local function fskv_save_number(key, value)
+    local ok, saved = pcall(fskv.set, key, value)
+    if not ok or not saved then
+        log.warn(TAG, "save cursor failed", key, value)
+        return false
+    end
+    return true
+end
+
+local function valid_oss_url(value)
+    if type(value) ~= "string" then return false end
+    if value:find("[%c%s\\]") then return false end
+    return value:match("^https://[^/%s]+/[^%s]+") ~= nil
+end
+
+local function fetch_manifest()
+    local called, code, _resp_headers, resp_body = pcall(function()
+        return http.request("GET", MANIFEST_URL, {}, nil, {
+            adapter = socket.LWIP_GP,
+            timeout = REQUEST_TIMEOUT_MS,
+        }).wait()
+    end)
+    if not called then
+        log.warn(TAG, "manifest http error", code)
+        return nil
+    end
+    log.info(TAG, "manifest", code)
+    if code ~= 200 or type(resp_body) ~= "string" then
+        log.warn(TAG, "manifest request failed", code)
+        return nil
+    end
+    local ok, decoded = pcall(json.decode, resp_body)
+    if not ok or type(decoded) ~= "table" then
+        log.warn(TAG, "invalid manifest json")
+        return nil
+    end
+    return decoded
+end
+
+-- OSS 直读模式：优先未读 inbox 页（seq > last_inbox_seq），否则循环 loop 页。
+local function refresh_from_oss(remember_displayed)
+    if not config_ready() then return false end
+    mobile.flymode(0, false)
+    if not wait_for_4g(WAIT_4G_SECONDS) then
+        log.warn(TAG, "4G not ready, keep current picture")
+        return false
+    end
+
+    local manifest = fetch_manifest()
+    if not manifest then return false end
+
+    local selected, next_loop_index = nil, nil
+    local inbox = type(manifest.inbox) == "table" and manifest.inbox or {}
+    local last_seq = fskv_get_number(OSS_INBOX_SEQ_KEY, 0)
+    for _, page in ipairs(inbox) do
+        if type(page) == "table" then
+            local seq = tonumber(page.seq)
+            if seq and seq > last_seq and valid_oss_url(page.url) then
+                selected = { page = page, source = "inbox", seq = seq }
+                break
+            end
+        end
+    end
+
+    if not selected then
+        local loop = type(manifest.loop) == "table" and manifest.loop or {}
+        local count = #loop
+        if count > 0 then
+            local loop_index = fskv_get_number(OSS_LOOP_INDEX_KEY, 0)
+            local idx = math.floor(loop_index) % count
+            if idx < 0 then idx = idx + count end
+            local page = loop[idx + 1]
+            if type(page) == "table" and valid_oss_url(page.url) then
+                selected = { page = page, source = "loop" }
+                next_loop_index = (idx + 1) % count
+            end
+        end
+    end
+
+    if not selected then
+        log.info(TAG, "manifest has no displayable page, keep current picture")
+        return false
+    end
+
+    local page = selected.page
+    local frame, err = download_frame(page.url, false)
+    os.remove(DOWNLOAD_PICTURE)
+    if not frame then
+        log.warn(TAG, "fetch oss picture failed", err)
+        return false
+    end
+
+    local shown, ms = draw(frame)
+    if not shown then
+        log.error(TAG, "display failed", tostring(page.id))
+        return false
+    end
+    if remember_displayed then remember_displayed("love") end
+    if selected.source == "inbox" then
+        fskv_save_number(OSS_INBOX_SEQ_KEY, selected.seq)
+        log.info(TAG, "displayed oss inbox", tostring(page.id), selected.seq, ms, "ms")
+    else
+        fskv_save_number(OSS_LOOP_INDEX_KEY, next_loop_index)
+        log.info(TAG, "displayed oss loop", tostring(page.id), next_loop_index, ms, "ms")
+    end
+    return true
+end
+
 -- 返回 true 表示成功显示并 ack；否则保持屏幕现有画面。
 local function refresh_from_love(remember_displayed)
+    if OSS_MODE then
+        return refresh_from_oss(remember_displayed)
+    end
     if not config_ready() then return false end
     local imei = device_id()
     if not safe_segment(imei) then
@@ -268,7 +406,7 @@ local function refresh_from_love(remember_displayed)
         return false
     end
 
-    local frame, err = download_frame(BASE_URL .. image_url)
+    local frame, err = download_frame(BASE_URL .. image_url, true)
     os.remove(DOWNLOAD_PICTURE)
     if not frame then
         log.warn(TAG, "fetch picture failed", err)
